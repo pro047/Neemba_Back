@@ -8,6 +8,7 @@ This module must not import ``websocket.py`` — the hub imports us.
 """
 import asyncio
 import os
+import re
 from typing import Literal, Protocol
 
 import httpx
@@ -36,8 +37,14 @@ def classify_drop(close_code: int | None, detected_by: str) -> DropKind:
     return "other"
 
 
+# client_id comes from the app's query string, so it is untrusted text that ends
+# up in a Discord message ("@here" would ping the channel). Sanitize BEFORE
+# cutting, or "@here-123" would shrink to 7 chars.
+_ID_UNSAFE = re.compile(r"[^A-Za-z0-9-]")
+
+
 def short_id(value: str) -> str:
-    return value[:8]
+    return _ID_UNSAFE.sub("", value)[:8]
 
 
 def format_duration(seconds: float) -> str:
@@ -185,7 +192,10 @@ class DiscordListenerAlerter:
         for attempt in range(2):
             try:
                 resp = await self._client.post(
-                    self._webhook_url, json={"content": content})
+                    self._webhook_url,
+                    # parse=[] disables every mention type as a second wall.
+                    json={"content": content,
+                          "allowed_mentions": {"parse": []}})
             except httpx.HTTPError as e:
                 # Log the type only — messages can echo the URL (secret token).
                 print("listener-alert: post failed:", type(e).__name__)
