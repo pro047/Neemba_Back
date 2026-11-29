@@ -23,6 +23,15 @@
 7. 이미 열린 같은 clientId 의 blip 이 있고 명부에 옛 소켓이 없으면 probe 없이 즉시 "🟢 복귀" (현행 그대로).
 8. Discord 전송 payload 에 `"allowed_mentions": {"parse": []}` 를 넣고, 메시지에 넣는 clientId 조각은 영문·숫자·`-` 만 남긴다.
 
+## 설계 게이트 결정 (사람, 2026-11-29 — DESIGN.md 77271a68d55b)
+- D:219 예 — probe 대기 중 세션이 끝나면(detach) 새 소켓의 접속/복귀 알림과 replaced blip 을 만들지 않고 "🔚 세션 종료" 1건만 낸다.
+- D:220 예 — probe 표시는 옛 소켓의 `_Conn.probe` 필드. attach 는 probe 를 기다리지 않고 즉시 반환한다(ping·P초 대기·close 는 락 밖 별도 태스크, 명부 변경·blip·매칭은 판정 시점 락 안).
+
+## 실물 확인 결과 (dev, 2026-11-29 16:55~16:59 KST, 테스트 WS 클라이언트 · Discord 는 prod 채널)
+- D:223 같은 clientId 살아 있는 소켓 2개: 옛 소켓이 probe 에 즉시 pong, 둘 다 104초 유지, "🟢 청취자 접속" 2건.
+- D:224 옛 소켓 무응답 후 재접속: probe 시작 5.0초 뒤 옛 소켓 1000 close, "🟢 복귀 … 끊긴 시간 0초" 1건, 80초간 뒤늦은 🔴 0건, ws_blips `replaced` 행 reconnected.
+- D:225 `clientId=@here`: 메시지에 "기기 here" 로 찍히고 멘션 없음. 단 정화가 `@` 를 먼저 지워 Discord `allowed_mentions` 자체의 차단은 이 시험으로 검증되지 않았다.
+
 ## 설계에서 정할 것 ([결정] 으로 묻는다)
 - probe 대기 중 세션이 종료(detach)될 때의 처리
 - probe 중인 소켓 표시 방법(필드 등)과 락 안/밖 경계 — 기존 "close 는 락 밖" 원칙 유지
