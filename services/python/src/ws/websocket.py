@@ -37,6 +37,14 @@ from starlette.websockets import WebSocketState
 
 from src.monitoring import metrics
 from src.ws.blip_recorder import WsBlipRecorder
+from src.ws.listener_alert import (
+    ListenerAlertSink,
+    classify_drop,
+    format_attach,
+    format_drop,
+    format_reconnect,
+    format_session_end,
+)
 
 # node 의 rtmp 라우터 zod 기본값과 같은 값 (`router/rtmp.ts:42`).
 DEFAULT_TARGET_LANG = "en-US"
@@ -54,13 +62,32 @@ CLOSE_SESSION_NOT_FOUND = 4404
 # 멈춰야 할지 판단할 수 없었다. 클라이언트 동작은 4404 와 같다(재시도 중단).
 CLOSE_SESSION_ENDED = 4410
 
+# ws_blips.detected_by for a socket the hub retired because the same
+# client_id attached again before the old socket's loss was detected.
+DETECTED_BY_REPLACED = "replaced"
+
 _PING_INTERVAL_SECONDS = 30
 _PONG_TIMEOUT_SECONDS = 60
+
+# Seconds to wait for the old socket's answer before retiring it. Read at call
+# time (module global), never bound as a default argument, so tests can patch it.
+_REPLACE_PROBE_TIMEOUT_SECONDS = 5.0
 
 
 def _norm_lang(lang: str | None) -> str:
     """언어 채널 키 정규화. 'en-US' 와 'en-us' 가 다른 채널이 되면 안 된다."""
     return (lang or DEFAULT_TARGET_LANG).strip().lower()
+
+
+class _ReplaceProbe:
+    """Liveness check of one listed socket, started by a same-device attach."""
+
+    __slots__ = ("answered", "alive")
+
+    def __init__(self) -> None:
+        # Set exactly once: by on_pong (alive) or by _drop_conn (dead).
+        self.answered = asyncio.Event()
+        self.alive: bool | None = None
 
 
 class _Conn:
@@ -74,7 +101,7 @@ class _Conn:
     __slots__ = (
         "ws", "session_id", "target_lang", "client_id", "send_gate",
         "keepalive_task", "last_pong_time", "first_pong_received",
-        "first_ping_sent_time",
+        "first_ping_sent_time", "probe",
     )
 
     def __init__(
@@ -93,22 +120,33 @@ class _Conn:
         self.last_pong_time = 0.0
         self.first_pong_received = False
         self.first_ping_sent_time = 0.0
+        self.probe: _ReplaceProbe | None = None
 
 
 class _OpenBlip:
     """기록 중인 순단 1건. ``task`` 는 insert 를 돌리는 fire-and-forget 태스크."""
 
-    __slots__ = ("task", "client_id", "lost")
+    __slots__ = ("task", "client_id", "lost", "opened_at")
 
     def __init__(self, task: "asyncio.Task[int | None]", client_id: str) -> None:
         self.task = task
         self.client_id = client_id
         self.lost = 0
+        # Monotonic, for the reconnect alert's "끊긴 시간". The DB computes its
+        # own duration_ms in SQL and never returns it, so this can differ by ms.
+        self.opened_at = time.monotonic()
 
 
 class WebSocketHub:
-    def __init__(self, blip_recorder: WsBlipRecorder | None = None) -> None:
+    def __init__(
+        self,
+        blip_recorder: WsBlipRecorder | None = None,
+        alert_sink: ListenerAlertSink | None = None,
+    ) -> None:
         self._lock = asyncio.Lock()
+        # Listener event alerts (Discord). None = off. notify() is sync and only
+        # enqueues, so it is safe to call outside the lock without awaiting.
+        self._alert_sink = alert_sink
         # (session_id, lang) -> 그 언어 채널에 붙은 소켓 집합 (D2).
         self._channels: Dict[tuple[str, str], set[WebSocket]] = {}
         # ws -> _Conn. 소켓별 자원의 단일 소유자이자 '붙어 있는 소켓' 명부.
@@ -164,6 +202,10 @@ class WebSocketHub:
         """지금 붙어 있는 청취자 소켓 수 (P1: 상태 개요·게이지용)."""
         return sum(1 for ws in list(self._conns) if self._is_connected(ws))
 
+    def _session_listener_count_locked(self, session_id: str) -> int:
+        """이 세션에 등재된 소켓 수 (세션별 게이지용). (_lock 보유 전제)"""
+        return sum(1 for c in self._conns.values() if c.session_id == session_id)
+
     # --- 세션 등록 ---------------------------------------------------------
 
     async def register_session(
@@ -183,6 +225,8 @@ class WebSocketHub:
                 # 안 옮기면 그 소켓들은 등재된 채로 영원히 자막을 못 받는다.
                 self._move_channel_locked(session_id, previous, lang)
             metrics.set_active_session(True)
+            metrics.open_session_series(
+                session_id, self._session_listener_count_locked(session_id))
         print('hub: session registered', session_id, lang)
 
     def _move_channel_locked(
@@ -197,6 +241,15 @@ class WebSocketHub:
             conn = self._conns.get(ws)
             if conn is not None:
                 conn.target_lang = new_lang
+
+    def _alert(self, text: str) -> None:
+        """Hand one alert line to the sink. A broken sink must never break the hub."""
+        if self._alert_sink is None:
+            return
+        try:
+            self._alert_sink.notify(text)
+        except Exception as e:
+            print('hub: alert sink failed (ignored):', repr(e))
 
     # --- attach / detach ---------------------------------------------------
 
@@ -219,10 +272,13 @@ class WebSocketHub:
         있으면 종료된 세션이 재접속만으로 되살아나고, 그러면 stale drop 규약
         (§7 에러B)과 ``neemba_hub_active_session`` 낙하가 함께 무너진다.
 
-        ``client_id`` 는 호출자가 줄 수 있고(앱이 보내기 시작하면 P2 에서 정확한
-        순단 매칭이 된다) 없으면 서버가 발급한다.
+        ``client_id`` 는 기기 id 다. 보내면(None·"" 은 안 보낸 것) 그 id 로만
+        복귀가 짝지어지고, 같은 세션에 같은 id 의 옛 소켓이 아직 명부에 있으면
+        그것을 교체한다. 없으면 서버가 접속마다 새 id 를 발급하므로 어떤 순단과도
+        짝지어지지 않는다.
         """
-        cid = client_id or uuid.uuid4().hex
+        supplied = bool(client_id)
+        cid = client_id if supplied and client_id else uuid.uuid4().hex
         # accept 를 등재보다 먼저: 등재된 소켓에 accept 전 send 가 나가면
         # application_state 가 CONNECTING 이라 그 자막만 조용히 버려진다.
         # 거절할 때도 accept 는 필요하다 — accept 전 close 는 핸드셰이크 실패
@@ -231,6 +287,8 @@ class WebSocketHub:
 
         conn: _Conn | None = None
         reopened: _OpenBlip | None = None
+        listeners = 0
+        probed: list[_Conn] = []
 
         async with self._lock:
             existing = self._conns.get(ws)
@@ -252,11 +310,21 @@ class WebSocketHub:
                 conn = _Conn(ws, session_id, lang, cid)
                 self._conns[ws] = conn
                 self._channels.setdefault((session_id, lang), set()).add(ws)
+                # The same device's listed socket is not retired here: it is
+                # probed for liveness first (a live one must survive), and the
+                # alert + blip match wait for that verdict.
+                if supplied:
+                    probed = self._start_replace_probe_locked(
+                        session_id, cid, ws)
                 metrics.set_listeners(len(self._conns))
+                listeners = self._session_listener_count_locked(session_id)
+                metrics.set_session_listeners(session_id, listeners)
 
                 # §4-7: 이 재접속이 세션의 열린 blip 을 닫는다. 같은 락 안에서
-                # 판정해야 attach 경쟁과 직렬화된다.
-                reopened = self._match_open_blip_locked(session_id, cid)
+                # 판정해야 attach 경쟁과 직렬화된다. While a probe is
+                # pending the match is deferred to the verdict.
+                if not probed:
+                    reopened = self._match_open_blip_locked(session_id, cid)
 
         if conn is None:
             print('hub: attach rejected, not a live session', session_id,
@@ -267,8 +335,24 @@ class WebSocketHub:
                 print('hub: reject close failed (ignored):', repr(e))
             return None
 
-        if reopened is not None:
+        if probed:
+            # Fire-and-forget: attach must not wait up to P seconds, or the
+            # /ws greeting is delayed by the same amount. No alert yet (the
+            # verdict decides between "접속" and "복귀").
+            self._spawn(self._run_replace_probe(conn, probed))
+        elif reopened is not None:
             self._spawn(self._finish_blip(reopened))
+            self._alert(format_reconnect(
+                session_id=session_id,
+                client_id=cid,
+                dropped_client_id=reopened.client_id,
+                duration_s=time.monotonic() - reopened.opened_at,
+                lost_count=reopened.lost,
+                listeners=listeners,
+            ))
+        else:
+            self._alert(format_attach(
+                session_id=session_id, client_id=cid, listeners=listeners))
 
         conn.keepalive_task = asyncio.create_task(self._keepalive_loop(conn))
         print('curr ws :', ws, 'session:', session_id,
@@ -293,6 +377,12 @@ class WebSocketHub:
             abandoned = self._release_blips_locked(session_id)
             metrics.set_active_session(bool(self._sessions))
             metrics.set_listeners(len(self._conns))
+            metrics.remove_session_series(session_id)
+
+        # One summary per real session end; per-socket drop alerts stay silent
+        # here because the 4410 closes never reach _drop_conn (owner check).
+        self._alert(format_session_end(
+            session_id=session_id, listeners=len(conns)))
 
         # close 는 락 밖에서. 안에서 하면 게이트를 쥔 느린 소켓 하나가
         # 허브 전체(_lock)를 얼린다 — 소켓이 N개가 된 지금은 그게 전면 정지다.
@@ -341,8 +431,36 @@ class WebSocketHub:
                 # 이미 정리됨 — 중복 통지(끊김 통지 + keepalive)는 여기서 멎는다.
                 return
             self._forget_conn_locked(conn)
-            self._open_blip_locked(conn, close_code, close_reason, detected_by)
+            probe = conn.probe
+            probing = probe is not None
+            if probe is not None:
+                # Lost while a same-device attach was probing it: that is the
+                # "no pong" outcome, not a standalone drop. Record it as
+                # replaced so the probe verdict's match closes it into one
+                # "복귀" alert, and wake the probe task right away.
+                self._open_blip_locked(conn, None, None, DETECTED_BY_REPLACED)
+                probe.alive = False
+                probe.answered.set()
+                conn.probe = None
+            else:
+                self._open_blip_locked(
+                    conn, close_code, close_reason, detected_by)
             metrics.set_listeners(len(self._conns))
+            remaining = self._session_listener_count_locked(conn.session_id)
+            # Only for a still-live session: a late drop after detach must not
+            # resurrect the series that detach just removed.
+            if conn.session_id in self._sessions:
+                metrics.set_session_listeners(conn.session_id, remaining)
+        # After the owner check above, so a duplicate notice alerts once.
+        if not probing:
+            self._alert(format_drop(
+                classify_drop(close_code, detected_by),
+                session_id=conn.session_id,
+                client_id=conn.client_id,
+                close_code=close_code,
+                detected_by=detected_by,
+                listeners=remaining,
+            ))
         self._cancel_keepalive(conn)
         # 기본 1000 그대로 — 여기서 CLOSE_SESSION_ENDED 를 쓰면 안 된다. 소켓
         # 하나가 keepalive 로 떨어졌을 뿐 세션은 살아 있고, 그 청취자는 재접속을
@@ -363,8 +481,9 @@ class WebSocketHub:
 
         detach 와 달리 **세션을 끝내지 않는다** — 나머지 청취자는 계속 듣는다.
         주인 검사로 늦게 도착한 통지(이미 정리된 소켓)는 무시한다.
-        close_code/reason 은 클라 close frame 값(1001=정상 종료, 1006=비정상
-        단절)으로 ws_blips 에 기록된다 (§4-7).
+        close_code/reason 은 클라 close frame 값으로 ws_blips 에 기록된다 (§4-7).
+        1001 은 정상 종료가 아니다 — mvp 앱(마일스톤 A~)은 ping 무응답 시 1001
+        로 닫고 재연결한다. 1005=코드 없는 close, 1006=close frame 없는 단절.
 
         ``detected_by`` 는 ws_blips 행에 그대로 실린다. /ws 의 일반 예외 경로도
         이 함수를 쓰므로(정상 close frame 이 아니다) 그쪽은 다른 값을 넘긴다.
@@ -414,6 +533,7 @@ class WebSocketHub:
             if not targets:
                 # 아무도 못 받은 문장은 이 세션의 열린 순단들이 놓친 문장이다.
                 self._count_lost_locked(session_id)
+                metrics.record_undelivered(session_id)
 
         if not targets:
             print('hub: no connected listener', session_id, lang)
@@ -518,19 +638,116 @@ class WebSocketHub:
             _OpenBlip(task, conn.client_id)
         )
 
+    def _start_replace_probe_locked(
+        self, session_id: str, client_id: str, ws: WebSocket
+    ) -> list[_Conn]:
+        """Mark listed sockets of the same device as being probed.
+
+        Same session only. The roster is untouched: a socket that answers must
+        stay. Sockets already probed by an earlier attach are skipped so one
+        socket never has two verdicts. (_lock 보유 전제)
+        """
+        olds = [
+            c for c in self._conns.values()
+            if c.session_id == session_id
+            and c.client_id == client_id
+            and c.ws is not ws
+            and c.probe is None
+        ]
+        for conn in olds:
+            conn.probe = _ReplaceProbe()
+        return olds
+
+    async def _probe_one(self, old: _Conn) -> bool:
+        """True = the old socket is alive. Runs outside the lock."""
+        probe = old.probe
+        if probe is None:
+            return False
+        if probe.answered.is_set():
+            return bool(probe.alive)
+        if not await self._send_ping(old):
+            return False
+        try:
+            await asyncio.wait_for(
+                probe.answered.wait(), _REPLACE_PROBE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            return False
+        return bool(probe.alive)
+
+    async def _run_replace_probe(self, new: _Conn, olds: list[_Conn]) -> None:
+        try:
+            alive = list(await asyncio.gather(
+                *(self._probe_one(o) for o in olds)))
+            async with self._lock:
+                retired, reopened, listeners, should_alert = (
+                    self._finish_replace_probe_locked(new, olds, alive))
+        except Exception as e:
+            print('hub: replace probe failed (ignored):', repr(e))
+            return
+
+        # close outside the lock, same rule as detach/_drop_conn.
+        for old in retired:
+            self._cancel_keepalive(old)
+            self._spawn(self._safe_close(old))
+            print('hub: replaced stale socket', new.client_id,
+                  'session:', new.session_id)
+        if not should_alert:
+            return
+        if reopened is not None:
+            self._spawn(self._finish_blip(reopened))
+            self._alert(format_reconnect(
+                session_id=new.session_id,
+                client_id=new.client_id,
+                dropped_client_id=reopened.client_id,
+                duration_s=time.monotonic() - reopened.opened_at,
+                lost_count=reopened.lost,
+                listeners=listeners,
+            ))
+        else:
+            self._alert(format_attach(
+                session_id=new.session_id,
+                client_id=new.client_id,
+                listeners=listeners,
+            ))
+
+    def _finish_replace_probe_locked(
+        self, new: _Conn, olds: list[_Conn], alive: list[bool]
+    ) -> tuple[list[_Conn], _OpenBlip | None, int, bool]:
+        """Apply the verdicts. (_lock 보유 전제)
+
+        Returns (retired, reopened, listeners, should_alert).
+        """
+        for old in olds:
+            old.probe = None
+        # Session ended (detach) or the new socket is gone: detach already
+        # cleared the roster, and opening a blip now would orphan it.
+        if (new.session_id not in self._sessions
+                or self._conns.get(new.ws) is not new):
+            return [], None, 0, False
+
+        retired: list[_Conn] = []
+        for old, is_alive in zip(olds, alive):
+            # Owner check: a probed socket that _drop_conn already removed has
+            # its replaced blip open; retiring it again would double-count.
+            if not is_alive and self._conns.get(old.ws) is old:
+                self._forget_conn_locked(old)
+                self._open_blip_locked(old, None, None, DETECTED_BY_REPLACED)
+                retired.append(old)
+
+        metrics.set_listeners(len(self._conns))
+        listeners = self._session_listener_count_locked(new.session_id)
+        metrics.set_session_listeners(new.session_id, listeners)
+        reopened = self._match_open_blip_locked(new.session_id, new.client_id)
+        return retired, reopened, listeners, True
+
     def _match_open_blip_locked(
         self, session_id: str, client_id: str
     ) -> _OpenBlip | None:
         """재접속한 소켓이 닫을 순단을 고른다. (_lock 보유 전제)
 
-        client_id 가 일치하면 그것 — 앱이 ``/ws?clientId=`` 를 보내기 시작하면
-        (P2) 코드 변경 없이 정확 매칭이 된다.
-
-        P1 에서는 앱이 안 보내 서버가 접속마다 새 id 를 발급하므로 정확 매칭이
-        성립하지 않는다. 그래서 같은 세션의 **가장 오래된** 열린 순단을 복귀로
-        본다 (사용자 결정 2026-08-08). 청취자가 여럿이면 A 의 순단이 B 의
-        접속으로 닫히는 오귀속이 가능하다 — 정확도보다 '순단 이력이 전부
-        미복귀로 남지 않는 것'을 택한 결과다.
+        client_id 가 같은 **가장 오래된** 1건만 짝짓는다. 일치가 없으면 None 이고
+        큐는 그대로다 — 예전의 "가장 오래된 순단을 가져가는" 대체 매칭은 A 의
+        순단을 B 의 접속으로 닫는 오귀속을 만들어 없앴다.
         """
         queue = self._open_blips.get(session_id)
         if not queue:
@@ -541,8 +758,6 @@ class WebSocketHub:
                 del queue[i]
                 matched = blip
                 break
-        if matched is None:
-            matched = queue.popleft()
         if not queue:
             del self._open_blips[session_id]
         return matched
@@ -671,6 +886,12 @@ class WebSocketHub:
         if conn is None:
             return
         conn.last_pong_time = time.time()
+        probe = conn.probe
+        if probe is not None and not probe.answered.is_set():
+            # Any frame from the old socket after the new one attached proves
+            # it is alive (main.py routes every received frame here).
+            probe.alive = True
+            probe.answered.set()
         if not conn.first_pong_received:
             conn.first_pong_received = True
             print('keepalive: first pong received!', conn.client_id)

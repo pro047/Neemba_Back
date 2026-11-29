@@ -32,6 +32,8 @@ from src.deepL.deepL import DeeplTranslationService
 from src.monitor.node_metrics import fetch_node_gauges, gauge_bool, gauge_int
 from src.monitoring import metrics
 from src.pushClient.pusher import Pusher
+from src.diagnostics import client_logs as cl
+from src.repository.implementation import client_diagnostics_repository as cdr
 from src.repository.implementation import monitor_query_repository as mq
 from src.repository.implementation.translation_repository import (
     close_stale_sessions,
@@ -41,6 +43,7 @@ from src.repository.implementation.translation_repository import (
 from src.repository.implementation import ws_blip_repository as wb
 from src.separator.kss_separator import SentenceSeparator
 from src.ws.blip_recorder import WsBlipRecorder
+from src.ws.listener_alert import DiscordListenerAlerter, webhook_url_from_env
 from src.ws.monitor import MonitorHub
 from src.ws.websocket import WebSocketHub
 
@@ -86,7 +89,13 @@ async def lifespan(app: FastAPI):
         deepl_api = app.state.deepl_config['deepl_api_key']
 
         # §4-7 순단 계측: /ws 끊김·재접속을 ws_blips 에 기록 (DB 실패는 recorder 가 격리)
-        hub = WebSocketHub(blip_recorder=WsBlipRecorder(app.state.db_pool))
+        # Listener event alerts: unset DISCORD_WEBHOOK_URL -> log-only (no POST).
+        alerter = DiscordListenerAlerter(webhook_url_from_env())
+        app.state.listener_alerter = alerter
+        hub = WebSocketHub(
+            blip_recorder=WsBlipRecorder(app.state.db_pool),
+            alert_sink=alerter,
+        )
         monitor_hub = MonitorHub()
         translator = DeeplTranslationService(deepl_api)
         pusher = Pusher(hub, monitor_hub=monitor_hub, db_pool=app.state.db_pool)
@@ -134,6 +143,9 @@ async def lifespan(app: FastAPI):
         )
         app.state.loop_lag_task.add_done_callback(_log_task_result)
 
+        app.state.listener_alert_task = asyncio.create_task(alerter.run())
+        app.state.listener_alert_task.add_done_callback(_log_task_result)
+
         logger.info(">>> lifespan : init done")
         print(f"--------ws : {app.state.get_ws_config} -------")
         print(">>> hub at lifespan:", id(app.state.hub))
@@ -150,7 +162,8 @@ async def lifespan(app: FastAPI):
 
         background_tasks = tuple(
             getattr(app.state, name, None)
-            for name in ("consumer_task", "separator_task", "loop_lag_task")
+            for name in ("consumer_task", "separator_task", "loop_lag_task",
+                         "listener_alert_task")
         )
 
         for task in background_tasks:
@@ -161,6 +174,11 @@ async def lifespan(app: FastAPI):
             if task:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+
+        # After the worker is cancelled: closes only a client run() built itself.
+        if getattr(app.state, "listener_alerter", None):
+            with contextlib.suppress(Exception):
+                await app.state.listener_alerter.aclose()
 
         if getattr(app.state, "db", None):
             with contextlib.suppress(Exception):
@@ -329,6 +347,56 @@ def get_db_pool(request: Request):
     Used by the Phase 4 capture path and the Phase 5 history API.
     """
     return request.app.state.db_pool
+
+
+# Client-diagnostics upload is unauthenticated, so it must not be able to starve
+# the shared pool (max_size=10, no command_timeout). Two slots leave eight
+# connections for capture and the monitor API. The deadline is shorter than
+# nginx proxy_read_timeout (30s) and includes the wait for a slot — a request
+# queued behind the semaphore would otherwise hang past the proxy timeout.
+# Read as a module global per request (tests patch it).
+CLIENT_LOGS_DB_TIMEOUT_SECONDS = 10.0
+_CLIENT_LOGS_DB_SLOTS = asyncio.Semaphore(2)
+
+
+@app.post("/api/diagnostics/client-logs", response_model=cl.ClientLogAck, response_model_by_alias=True)
+async def client_logs_upload(request: Request, pool=Depends(get_db_pool)):
+    """Store device log lines idempotently on ``(installId, seq)``.
+
+    Error bodies are fixed strings on purpose: this endpoint is public, so no
+    exception text, SQL or path may reach the caller. 503 means "stored or not
+    is unknown" — the app resends, and the unique key absorbs the repeat.
+    """
+    try:
+        raw = await cl.read_body_capped(
+            request.stream(), content_length=request.headers.get("content-length")
+        )
+        upload = cl.decode_upload(raw)
+    except cl.PayloadTooLarge:
+        raise HTTPException(status_code=413, detail="payload too large")
+    except cl.InvalidUpload:
+        raise HTTPException(status_code=422, detail="invalid upload")
+    except Exception:
+        logger.exception("client_logs_upload: reading request failed")
+        raise HTTPException(status_code=503, detail="temporarily unavailable")
+
+    parsed = cl.normalize_entries(upload.entries)
+    app_version = (
+        cl.sanitize_text(upload.app_version) if upload.app_version is not None else None
+    )
+    try:
+        async with asyncio.timeout(CLIENT_LOGS_DB_TIMEOUT_SECONDS):
+            async with _CLIENT_LOGS_DB_SLOTS:
+                inserted = await cdr.insert_entries(
+                    pool,
+                    install_id=str(upload.install_id),
+                    app_version=app_version,
+                    entries=parsed,
+                )
+    except Exception:
+        logger.exception("client_logs_upload: insert failed")
+        raise HTTPException(status_code=503, detail="temporarily unavailable")
+    return cl.build_ack(upload, parsed, inserted)
 
 
 @app.get("/ping")
