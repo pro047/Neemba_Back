@@ -797,8 +797,11 @@ async def test_ac19_queued_notifies_are_merged_into_one_post():
         assert len(cap.requests) == 1
         assert cap.requests[0].method == "POST"
         assert str(cap.requests[0].url) == WEBHOOK
+        # allowed_mentions blocks @here/@everyone pings (listener-replace-probe AC-40)
         assert json.loads(cap.requests[0].content) == {
-            "content": "[neemba] a\nb\nc"}
+            "content": "[neemba] a\nb\nc",
+            "allowed_mentions": {"parse": []},
+        }
     finally:
         await _stop(worker)
         await client.aclose()
