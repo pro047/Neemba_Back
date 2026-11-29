@@ -3,11 +3,15 @@
 사이드카는 앱 코드가 아니라 infra 스크립트지만, 규칙·dedup 로직은
 순수 함수라 여기(CI python-test)에 편입해 회귀를 막는다.
 """
+import importlib
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parents[3] / 'infra' / 'monitor'))
 
+import monitor  # noqa: E402
 from monitor import evaluate  # noqa: E402
 
 T0 = 1_800_000_000.0
@@ -503,25 +507,49 @@ def _zero_ticks(start, steps, sid=S1, u0=0, inc=1, **over):
             for i in range(steps)]
 
 
+def _armed_state(sids=(S1,), undelivered=None, now=T0 - 60):
+    """State after one active tick that observed >=1 listener on each sid.
+
+    monitor-alert-arming: a zero-listener interval only opens for sessions that
+    have had a listener at least once, so scenarios that expect the alert start
+    from this arming tick.
+    """
+    state, _ = evaluate({}, sess(now, {sid: 1 for sid in sids}, undelivered),
+                        now=now)
+    return state
+
+
+@pytest.fixture
+def n300(monkeypatch):
+    # Pins the threshold the pre-arming tests were written against ('300초째').
+    monkeypatch.setattr(monitor, 'NO_LISTENER_SECONDS', 300)
+
+
+@pytest.fixture
+def n600(monkeypatch):
+    # Pins the new default so a CI env value cannot move the expectations.
+    monkeypatch.setattr(monitor, 'NO_LISTENER_SECONDS', 600)
+
+
 # AC-6
-def test_zero_listeners_under_threshold_does_not_alert():
+def test_zero_listeners_under_threshold_does_not_alert(n300):
     # Arrange — T0 ~ T0+240 (0명 구간 240초)
     ticks = _zero_ticks(T0, 5)
 
     # Act
-    _, outs = _run({}, ticks)
+    _, outs = _run(_armed_state(undelivered={S1: 0}), ticks)
 
     # Assert
     assert all(_nl(a) == [] for a in outs)
 
 
 # AC-7
-def test_zero_listeners_over_threshold_with_drops_alerts_once():
+def test_zero_listeners_over_threshold_with_drops_alerts_once(n300):
     # Arrange — T0 ~ T0+300, U 0→5
     ticks = _zero_ticks(T0, 6)
 
     # Act
-    state, outs = _run({}, ticks)
+    state, outs = _run(_armed_state(undelivered={S1: 0}), ticks)
     state, next_alerts = evaluate(
         state, sess(T0 + 360, {S1: 0}, {S1: 6}), now=T0 + 360)
 
@@ -537,9 +565,9 @@ def test_zero_listeners_over_threshold_with_drops_alerts_once():
 
 
 # AC-8
-def test_listener_return_recovers_and_next_zero_interval_restarts():
+def test_listener_return_recovers_and_next_zero_interval_restarts(n300):
     # Arrange — 발화까지
-    state, _ = _run({}, _zero_ticks(T0, 6))
+    state, _ = _run(_armed_state(undelivered={S1: 0}), _zero_ticks(T0, 6))
 
     # Act
     state, back = evaluate(
@@ -586,50 +614,50 @@ def test_heartbeat_suppressed_while_only_session_has_no_listeners():
 
 
 # AC-11
-def test_zero_listeners_while_inactive_does_not_alert():
+def test_zero_listeners_while_inactive_does_not_alert(n300):
     # Arrange
     ticks = _zero_ticks(T0, 8, neemba_hub_active_session=0.0)
 
     # Act
-    _, outs = _run({}, ticks)
+    _, outs = _run(_armed_state(undelivered={S1: 0}), ticks)
 
     # Assert
     assert all(_nl(a) == [] for a in outs)
 
 
 # AC-13
-def test_zero_listeners_without_dropped_translation_does_not_alert():
+def test_zero_listeners_without_dropped_translation_does_not_alert(n300):
     # Arrange — U 가 구간 내내 3 그대로
     ticks = _zero_ticks(T0, 8, u0=3, inc=0)
 
     # Act
-    _, outs = _run({}, ticks)
+    _, outs = _run(_armed_state(undelivered={S1: 3}), ticks)
 
     # Assert
     assert all(_nl(a) == [] for a in outs)
 
 
 # AC-13
-def test_zero_listeners_without_undelivered_series_does_not_alert():
+def test_zero_listeners_without_undelivered_series_does_not_alert(n300):
     # Arrange — U 키 자체가 없음
     ticks = [(T0 + 60 * i, sess(T0 + 60 * i, {S1: 0})) for i in range(8)]
 
     # Act
-    _, outs = _run({}, ticks)
+    _, outs = _run(_armed_state(), ticks)
 
     # Assert
     assert all(_nl(a) == [] for a in outs)
 
 
 # AC-14
-def test_undelivered_counter_reset_rebases_without_alert():
+def test_undelivered_counter_reset_rebases_without_alert(n300):
     # Arrange — 50 에서 python 재시작으로 2 로 리셋, 이후 2→5
     values = [50, 50, 2, 3, 4, 5]
     ticks = [(T0 + 60 * i, sess(T0 + 60 * i, {S1: 0}, {S1: v}))
              for i, v in enumerate(values)]
 
     # Act
-    _, outs = _run({}, ticks)
+    _, outs = _run(_armed_state(undelivered={S1: 50}), ticks)
 
     # Assert
     assert all(_nl(a) == [] for a in outs[:-1])
@@ -655,14 +683,14 @@ def test_evaluate_does_not_inject_keys_into_caller_samples():
 
 
 # AC-16
-def test_one_unattended_session_alerts_even_when_another_has_listeners():
+def test_one_unattended_session_alerts_even_when_another_has_listeners(n300):
     # Arrange — 전역 합계라면 2 라서 못 잡는 경우
     ticks = [(T0 + 60 * i,
               sess(T0 + 60 * i, {S1: 2, S2: 0}, {S1: 0, S2: i}))
              for i in range(6)]
 
     # Act
-    _, outs = _run({}, ticks)
+    _, outs = _run(_armed_state((S1, S2), {S1: 0, S2: 0}), ticks)
 
     # Assert
     fired = _nl(outs[-1])
@@ -686,7 +714,7 @@ def test_heartbeat_not_suppressed_when_some_session_has_listeners():
 
 
 # AC-18
-def test_undelivered_of_other_session_does_not_count():
+def test_undelivered_of_other_session_does_not_count(n300):
     # Arrange — s1: 0명 360초지만 U 불변. s2: T0+120 부터 0명(240초), U 증가
     ticks = []
     for i in range(7):
@@ -698,16 +726,16 @@ def test_undelivered_of_other_session_does_not_count():
         ticks.append((now, sess(now, listeners, undelivered)))
 
     # Act
-    _, outs = _run({}, ticks)
+    _, outs = _run(_armed_state((S1, S2), {S1: 7, S2: 0}), ticks)
 
     # Assert
     assert all(_nl(a) == [] for a in outs)
 
 
 # AC-19
-def test_session_series_disappearing_recovers_and_clears_tracking():
+def test_session_series_disappearing_recovers_and_clears_tracking(n300):
     # Arrange — s1 발화까지
-    state, outs = _run({}, _zero_ticks(T0, 6))
+    state, outs = _run(_armed_state(undelivered={S1: 0}), _zero_ticks(T0, 6))
     assert len(_nl(outs[-1])) == 1
 
     # Act — 세션 해제로 s1 시리즈가 /metrics 에서 사라짐
@@ -719,14 +747,14 @@ def test_session_series_disappearing_recovers_and_clears_tracking():
 
 
 # AC-20
-def test_sessions_crossing_together_are_reported_in_one_alert():
+def test_sessions_crossing_together_are_reported_in_one_alert(n300):
     # Arrange — s1 +5, s2 +10 (같은 tick 에 함께 300초)
     ticks = [(T0 + 60 * i,
               sess(T0 + 60 * i, {S1: 0, S2: 0}, {S1: i, S2: 2 * i}))
              for i in range(6)]
 
     # Act
-    _, outs = _run({}, ticks)
+    _, outs = _run(_armed_state((S1, S2), {S1: 0, S2: 0}), ticks)
 
     # Assert
     fired = _nl(outs[-1])
@@ -738,14 +766,14 @@ def test_sessions_crossing_together_are_reported_in_one_alert():
 
 # --- 설계 경계 (검증 기준 밖) --------------------------------------------------
 
-def test_zero_interval_base_filled_when_undelivered_appears_later():
+def test_zero_interval_base_filled_when_undelivered_appears_later(n300):
     # Arrange — 0명 첫 tick 에 U 키가 없으면 base=None, 다음 tick 의 값으로 채움
     ticks = [(T0, sess(T0, {S1: 0}))]
     ticks += [(T0 + 60 * i, sess(T0 + 60 * i, {S1: 0}, {S1: i - 1}))
               for i in range(1, 6)]  # U: 0,1,2,3,4
 
     # Act
-    _, outs = _run({}, ticks)
+    _, outs = _run(_armed_state(), ticks)
 
     # Assert
     fired = _nl(outs[-1])
@@ -753,14 +781,14 @@ def test_zero_interval_base_filled_when_undelivered_appears_later():
     assert '4건' in fired[0]
 
 
-def test_scrape_failure_inside_zero_interval_keeps_interval_start():
+def test_scrape_failure_inside_zero_interval_keeps_interval_start(n300):
     # Arrange
     ticks = _zero_ticks(T0, 4)  # ~T0+180
     ticks.append((T0 + 240, {'_scrape_ok': 0.0}))
     ticks.append((T0 + 300, sess(T0 + 300, {S1: 0}, {S1: 5})))
 
     # Act
-    state, outs = _run({}, ticks)
+    state, outs = _run(_armed_state(undelivered={S1: 0}), ticks)
 
     # Assert
     fired = _nl(outs[-1])
@@ -770,7 +798,8 @@ def test_scrape_failure_inside_zero_interval_keeps_interval_start():
 
 def test_going_inactive_clears_zero_interval_tracking():
     # Arrange
-    state, _ = _run({}, _zero_ticks(T0, 3))
+    state, _ = _run(_armed_state(undelivered={S1: 0}), _zero_ticks(T0, 3))
+    assert S1 in state['_listeners_zero']
 
     # Act
     state, _ = evaluate(state, _idle(), now=T0 + 180)
@@ -809,7 +838,7 @@ def test_session_series_parser_ignores_unlabelled_and_created_keys():
     assert got == {S1: 4.0}
 
 
-def test_created_series_does_not_inflate_dropped_count():
+def test_created_series_does_not_inflate_dropped_count(n300):
     # Arrange — Counter 의 _created 시리즈(타임스탬프 값)가 섞여 들어와도
     ticks = []
     for now, s in _zero_ticks(T0, 6):
@@ -817,8 +846,374 @@ def test_created_series_does_not_inflate_dropped_count():
         ticks.append((now, s))
 
     # Act
-    _, outs = _run({}, ticks)
+    _, outs = _run(_armed_state(undelivered={S1: 0}), ticks)
 
     # Assert
     fired = _nl(outs[-1])
     assert len(fired) == 1 and '5건' in fired[0]
+
+
+# --- monitor-alert-arming: no_listeners 무장 · active 게이트 복구 ----------------
+# 정본 docs/prd/monitor-alert-arming.md. 청취자를 한 번이라도 관측한 세션
+# (state['_listeners_seen'])만 0명 구간을 연다. 기본 임계값은 600초.
+# nats_down(gate 'active') 은 세션이 비활성이어도 발화 중이면 복구만 판정한다.
+
+def _nats(alerts):
+    return [a for a in alerts if 'NATS 연결 끊김' in a]
+
+
+def _idle_fresh(now, **over):
+    return fresh(now, neemba_hub_active_session=0.0, **over)
+
+
+def _seen_then_zero(zero_ticks):
+    """T0: S1 1 listener (U 0); T0+60*i (i=1..zero_ticks): 0 listeners, U=i."""
+    return [(T0, sess(T0, {S1: 1}, {S1: 0}))] + [
+        (T0 + 60 * i, sess(T0 + 60 * i, {S1: 0}, {S1: i}))
+        for i in range(1, zero_ticks + 1)]
+
+
+def _nats_down_then_idle():
+    """Active tick at T0 (daily consumed), nats_down fires at T0+60."""
+    state, _ = evaluate({}, fresh(T0), now=T0)
+    state, alerts = evaluate(
+        state, fresh(T0 + 60, neemba_nats_connected=0.0), now=T0 + 60)
+    assert len(_nats(alerts)) == 1
+    return state
+
+
+# AC-21
+def test_never_seen_session_with_zero_listeners_900s_does_not_alert(n600):
+    # Arrange — 앱을 열기 전 구간: 청취자를 한 번도 관측 못 함, 매 틱 폐기 +1
+    ticks = [(T0 + 60 * i, sess(T0 + 60 * i, {S1: 0}, {S1: i}))
+             for i in range(16)]  # T0 ~ T0+900
+
+    # Act
+    state, outs = _run({}, ticks)
+
+    # Assert
+    assert all(_nl(a) == [] for a in outs)
+    assert state['_listeners_zero'] == {}
+    assert state['_listeners_seen'] == {}
+
+
+# AC-22
+def test_seen_session_zero_for_600s_with_drops_alerts_once(n600):
+    # Arrange
+    ticks = _seen_then_zero(12)  # 0명 T0+60 ~ T0+720
+
+    # Act
+    state, outs = _run({}, ticks)
+
+    # Assert
+    assert all(_nl(a) == [] for a in outs[:11])  # ~T0+600 (0명 540초)
+    fired = _nl(outs[11])                          # T0+660 (0명 600초)
+    assert len(fired) == 1
+    assert '600초째' in fired[0]
+    assert '10건' in fired[0]
+    assert S1[:8] in fired[0]
+    assert _nl(outs[12]) == []                     # T0+720 dedup
+    assert state['_listeners_seen'] == {S1: T0}
+
+
+# AC-23
+def test_seen_session_zero_for_599s_does_not_alert_but_600s_does(n600):
+    # Arrange
+    head = [(T0, sess(T0, {S1: 1}, {S1: 0})),
+            (T0 + 1, sess(T0 + 1, {S1: 0}, {S1: 0}))]
+
+    # Act
+    state_599, outs_599 = _run(
+        {}, head + [(T0 + 600, sess(T0 + 600, {S1: 0}, {S1: 5}))])
+    _, outs_600 = _run(
+        {}, head + [(T0 + 601, sess(T0 + 601, {S1: 0}, {S1: 5}))])
+
+    # Assert
+    assert _nl(outs_599[-1]) == []
+    fired = _nl(outs_600[-1])
+    assert len(fired) == 1
+    assert '600초째' in fired[0] and '5건' in fired[0]
+    assert state_599['_listeners_seen'] == {S1: T0}
+
+
+# AC-24
+def test_threshold_defaults_to_600_when_env_is_unset(monkeypatch):
+    # Arrange
+    monkeypatch.delenv('MONITOR_NO_LISTENER_THRESHOLD', raising=False)
+
+    try:
+        # Act
+        importlib.reload(monitor)
+        got = monitor.NO_LISTENER_SECONDS
+
+        # Assert
+        assert got == 600
+    finally:
+        monkeypatch.undo()
+        importlib.reload(monitor)
+
+
+# AC-24
+def test_threshold_env_value_overrides_default(monkeypatch):
+    # Arrange
+    monkeypatch.setenv('MONITOR_NO_LISTENER_THRESHOLD', '420')
+
+    try:
+        # Act
+        importlib.reload(monitor)
+        got = monitor.NO_LISTENER_SECONDS
+
+        # Assert
+        assert got == 420
+    finally:
+        monkeypatch.undo()
+        importlib.reload(monitor)
+
+
+# AC-25
+def test_nats_recovery_is_reported_after_session_went_inactive():
+    # Arrange — 활성 중 발화, daily 는 T0 에 이미 소비됨
+    state = _nats_down_then_idle()
+
+    # Act
+    state, still_down = evaluate(
+        state, _idle_fresh(T0 + 120, neemba_nats_connected=0.0), now=T0 + 120)
+    state, back = evaluate(
+        state, _idle_fresh(T0 + 180, neemba_nats_connected=1.0), now=T0 + 180)
+
+    # Assert
+    assert still_down == []
+    assert back == ['✅ nats_down 복구 (지속 2분 0초)']
+    assert state['nats_down']['active'] is False
+
+
+# AC-26
+def test_nats_down_while_inactive_does_not_fire_new_alert():
+    # Arrange — 비활성 틱에서 daily 소비
+    state, _ = evaluate({}, _idle_fresh(T0), now=T0)
+
+    # Act
+    state, alerts = evaluate(
+        state, _idle_fresh(T0 + 60, neemba_nats_connected=0.0), now=T0 + 60)
+
+    # Assert
+    assert _nats(alerts) == []
+    assert alerts == []
+    assert state['nats_down']['active'] is False
+
+
+# AC-27
+def test_no_listeners_recovers_on_session_end_and_clears_seen(n600):
+    # Arrange — 0명 600초 발화 (T0+660)
+    state, outs = _run({}, _seen_then_zero(11))
+    assert len(_nl(outs[-1])) == 1
+
+    # Act — 세션 종료: 비활성 + 세션별 시리즈 소멸
+    state, alerts = evaluate(state, _idle_fresh(T0 + 720), now=T0 + 720)
+
+    # Assert
+    assert _recovered(alerts) == ['✅ no_listeners 복구 (지속 1분 0초)']
+    assert state['_listeners_seen'] == {}
+    assert state['_listeners_zero'] == {}
+    assert state['no_listeners']['active'] is False
+
+
+# AC-28
+def test_nats_down_while_inactive_sends_no_reminder():
+    # Arrange
+    state = _nats_down_then_idle()
+
+    # Act — 발화 1801초 뒤, 비활성 + 여전히 끊김
+    state, alerts = evaluate(
+        state, _idle_fresh(T0 + 1861, neemba_nats_connected=0.0), now=T0 + 1861)
+
+    # Assert
+    assert alerts == []
+    assert state['nats_down']['active'] is True
+    assert state['nats_down']['last_alert'] == T0 + 60
+
+
+# AC-29
+def test_scrape_failure_while_inactive_does_not_recover_nats_down():
+    # Arrange
+    state = _nats_down_then_idle()
+    state, _ = evaluate(
+        state, _idle_fresh(T0 + 120, neemba_nats_connected=0.0), now=T0 + 120)
+
+    # Act
+    state, failed = evaluate(state, {'_scrape_ok': 0.0}, now=T0 + 180)
+    state, back = evaluate(
+        state, _idle_fresh(T0 + 240, neemba_nats_connected=1.0), now=T0 + 240)
+
+    # Assert
+    assert failed == []
+    assert back == ['✅ nats_down 복구 (지속 3분 0초)']
+
+
+# AC-29
+def test_scrape_failure_keeps_nats_down_active():
+    # Arrange
+    state = _nats_down_then_idle()
+
+    # Act
+    state, alerts = evaluate(state, {'_scrape_ok': 0.0}, now=T0 + 120)
+
+    # Assert
+    assert alerts == []
+    assert state['nats_down']['active'] is True
+
+
+# AC-30 (i)
+def test_series_vanishing_while_active_keeps_seen_and_drops_zero_entry(n600):
+    # Arrange
+    state, _ = evaluate({}, sess(T0, {S1: 1}, {S1: 0}), now=T0)
+
+    # Act — python 재시작 등으로 S1 시리즈가 잠깐 빠짐 (세션은 활성)
+    state, _ = evaluate(state, fresh(T0 + 60), now=T0 + 60)
+
+    # Assert
+    assert state['_listeners_seen'] == {S1: T0}
+    assert S1 not in state['_listeners_zero']
+
+
+# AC-30 (ii)
+def test_series_returning_at_zero_listeners_alerts_after_600s(n600):
+    # Arrange
+    state, _ = evaluate({}, sess(T0, {S1: 1}, {S1: 0}), now=T0)
+    state, _ = evaluate(state, fresh(T0 + 60), now=T0 + 60)
+    ticks = [(T0 + 60 * i, sess(T0 + 60 * i, {S1: 0}, {S1: i}))
+             for i in range(2, 14)]  # 0명 T0+120 ~ T0+780
+
+    # Act
+    state, outs = _run(state, ticks)
+
+    # Assert
+    assert all(_nl(a) == [] for a in outs[:10])  # ~T0+660 (0명 540초)
+    fired = _nl(outs[10])                          # T0+720 (0명 600초)
+    assert len(fired) == 1
+    assert '600초째' in fired[0] and '10건' in fired[0]
+    assert _nl(outs[11]) == []
+    assert state['_listeners_seen'] == {S1: T0}
+
+
+# AC-30 (iii)
+def test_seen_kept_after_series_vanished_is_cleared_on_inactive_tick(n600):
+    # Arrange
+    state, _ = evaluate({}, sess(T0, {S1: 1}, {S1: 0}), now=T0)
+    state, _ = evaluate(state, fresh(T0 + 60), now=T0 + 60)
+    assert state['_listeners_seen'] == {S1: T0}
+
+    # Act
+    state, _ = evaluate(state, _idle_fresh(T0 + 120), now=T0 + 120)
+
+    # Assert
+    assert state['_listeners_seen'] == {}
+
+
+# AC-30 (iv)
+def test_scrape_failure_keeps_seen(n600):
+    # Arrange
+    state, _ = evaluate({}, sess(T0, {S1: 1}, {S1: 0}), now=T0)
+
+    # Act
+    state, _ = evaluate(state, {'_scrape_ok': 0.0}, now=T0 + 60)
+
+    # Assert
+    assert state['_listeners_seen'] == {S1: T0}
+
+
+# --- monitor-alert-arming 경계 (검증 기준 밖) ------------------------------------
+
+def test_seen_keeps_first_observation_time_on_later_listener_ticks(n600):
+    # Arrange
+    ticks = [(T0, sess(T0, {S1: 1}, {S1: 0})),
+             (T0 + 60, sess(T0 + 60, {S1: 3}, {S1: 0})),
+             (T0 + 120, sess(T0 + 120, {S1: 1}, {S1: 0}))]
+
+    # Act
+    state, _ = _run({}, ticks)
+
+    # Assert
+    assert state['_listeners_seen'] == {S1: T0}
+
+
+def test_only_seen_session_is_reported_when_both_have_zero_listeners(n600):
+    # Arrange — S1 은 T0 에 청취자 관측, S2 는 끝까지 한 번도 없음
+    ticks = [(T0, sess(T0, {S1: 1, S2: 0}, {S1: 0, S2: 0}))] + [
+        (T0 + 60 * i, sess(T0 + 60 * i, {S1: 0, S2: 0}, {S1: i, S2: 2 * i}))
+        for i in range(1, 12)]
+
+    # Act
+    state, outs = _run({}, ticks)
+
+    # Assert
+    fired = _nl(outs[11])  # T0+660
+    assert len(fired) == 1
+    assert S1[:8] in fired[0]
+    assert S2[:8] not in fired[0]
+    assert '10건' in fired[0]
+    assert set(state['_listeners_zero']) == {S1}
+    assert set(state['_listeners_seen']) == {S1}
+
+
+def test_zero_interval_starts_after_first_listener_not_at_session_start(n600):
+    # Arrange — T0~T0+300 미관측 0명(폐기 증가), T0+360 첫 청취자, T0+420 부터 0명
+    ticks = [(T0 + 60 * i, sess(T0 + 60 * i, {S1: 0}, {S1: i}))
+             for i in range(6)]
+    ticks.append((T0 + 360, sess(T0 + 360, {S1: 1}, {S1: 6})))
+    ticks += [(T0 + 60 * i, sess(T0 + 60 * i, {S1: 0}, {S1: i}))
+              for i in range(7, 18)]  # T0+420 ~ T0+1020
+
+    # Act
+    state, outs = _run({}, ticks)
+
+    # Assert
+    assert all(_nl(a) == [] for a in outs[:-1])  # ~T0+960 (0명 540초)
+    fired = _nl(outs[-1])                          # T0+1020 (0명 600초)
+    assert len(fired) == 1
+    assert '600초째' in fired[0] and '10건' in fired[0]
+    assert state['_listeners_seen'] == {S1: T0 + 360}
+
+
+def test_next_session_must_rearm_after_inactive_tick(n600):
+    # Arrange — 이전 세션에서 무장 → 비활성 → 새 세션은 청취자 미관측
+    state, _ = evaluate({}, sess(T0, {S1: 1}, {S1: 0}), now=T0)
+    state, _ = evaluate(state, _idle_fresh(T0 + 60), now=T0 + 60)
+    ticks = [(T0 + 60 * i, sess(T0 + 60 * i, {S1: 0}, {S1: i}))
+             for i in range(2, 18)]  # 0명 900초
+
+    # Act
+    state, outs = _run(state, ticks)
+
+    # Assert
+    assert all(_nl(a) == [] for a in outs)
+    assert state['_listeners_seen'] == {}
+    assert state['_listeners_zero'] == {}
+
+
+def test_legacy_state_without_seen_drops_open_zero_interval(n600):
+    # Arrange — 배포 전 state.json: 900초 열린 0명 구간, _listeners_seen 키 없음
+    legacy = {'_listeners_zero': {S1: {'since': T0 - 900, 'base': 0.0}},
+              '_last_known_active': True, '_last_daily': T0}
+
+    # Act
+    state, alerts = evaluate(legacy, sess(T0, {S1: 0}, {S1: 50}), now=T0)
+
+    # Assert
+    assert _nl(alerts) == []
+    assert state['_listeners_zero'] == {}
+    assert state['_listeners_seen'] == {}
+
+
+def test_nats_recovery_while_inactive_does_not_touch_other_active_gate_rules():
+    # Arrange — nats_down 이 발화한 적 없으면 비활성 틱에 아무 것도 판정하지 않는다
+    state, _ = evaluate({}, fresh(T0), now=T0)
+
+    # Act
+    state, alerts = evaluate(
+        state, _idle_fresh(T0 + 60, neemba_nats_connected=1.0), now=T0 + 60)
+
+    # Assert
+    assert alerts == []
+    assert state['nats_down'] == {'active': False, 'since': 0.0,
+                                  'last_alert': 0.0}
