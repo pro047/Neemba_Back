@@ -29,9 +29,11 @@ LAST_BROADCAST = 'neemba_hub_last_broadcast_timestamp_seconds'
 STT_PAUSED = 'neemba_stt_paused'
 SESSION_LISTENERS = 'neemba_hub_session_listeners'
 UNDELIVERED = 'neemba_hub_undelivered_total'
-# Longer than the app's ~241s RTMP retry budget so a reconnecting app does not
-# page anyone (budget figure comes from the handoff; the app repo is not here).
-NO_LISTENER_SECONDS = int(os.environ.get('MONITOR_NO_LISTENER_THRESHOLD', '300'))
+# How long a humanly-noticeable "nobody is listening" stretch must last before
+# paging. The instant a listener drops is already announced by the realtime
+# listener-event alert, so this only has to filter out stretches that end on
+# their own (the old ~241s RTMP retry budget no longer bounds reconnects).
+NO_LISTENER_SECONDS = int(os.environ.get('MONITOR_NO_LISTENER_THRESHOLD', '600'))
 
 _SESSION_ID_RE = re.compile(r'sessionId="([^"]*)"')
 
@@ -275,14 +277,23 @@ def evaluate(state: dict, samples: dict, now: float) -> tuple[dict, list[str]]:
         listeners = _session_series(samples, SESSION_LISTENERS)
         undelivered = _session_series(samples, UNDELIVERED)
         zero = state.get('_listeners_zero', {})
+        # A session is "armed" once a listener was observed; before that, zero
+        # listeners just means the app has not been opened yet (false alarm).
+        # Not pruned when a series vanishes while active, so a python restart
+        # that briefly drops the series keeps the arming. Cleared on inactive.
+        seen = state.get('_listeners_seen', {})
         if not active:
             zero = {}
+            seen = {}
         else:
-            for sid in list(zero):
-                if listeners.get(sid) != 0.0:
-                    del zero[sid]
             for sid, value in listeners.items():
                 if value != 0.0:
+                    seen.setdefault(sid, now)
+            for sid in list(zero):
+                if listeners.get(sid) != 0.0 or sid not in seen:
+                    del zero[sid]
+            for sid, value in listeners.items():
+                if value != 0.0 or sid not in seen:
                     continue
                 current = undelivered.get(sid)
                 entry = zero.get(sid)
@@ -296,6 +307,7 @@ def evaluate(state: dict, samples: dict, now: float) -> tuple[dict, list[str]]:
                     # reset is not read as a negative (or huge) drop count.
                     entry['base'] = current
         state['_listeners_zero'] = zero
+        state['_listeners_seen'] = seen
 
         state['_last_known_active'] = active
         state['_scrape_fail_streak'] = 0
@@ -319,8 +331,14 @@ def evaluate(state: dict, samples: dict, now: float) -> tuple[dict, list[str]]:
                                        'last_alert': 0.0})
         if gate == 'daily' and not daily_due:
             continue
+        # An inactive session must still be able to *recover* an alert that
+        # fired while it was active (otherwise "recovered" is only reported
+        # when the next session starts). New firing/reminders stay blocked.
+        recovery_only = False
         if gate == 'active' and not (_is_active(samples) or daily_due):
-            continue
+            if not rule['active']:
+                continue
+            recovery_only = True
         if gate == 'last_known_active' and not state.get('_last_known_active'):
             continue
         # scrape 실패 시 앱 메트릭 기반 규칙은 판정 불가 → scrape_failed 만 판정
@@ -328,7 +346,9 @@ def evaluate(state: dict, samples: dict, now: float) -> tuple[dict, list[str]]:
             continue
 
         firing = predicate(samples, now)
-        gap = _broadcast_gap(samples, now)
+        if recovery_only and firing:
+            continue
+        gap =_broadcast_gap(samples, now)
         offenders = samples['_no_listener_offenders']
         fmt = dict(
             gap=gap,
