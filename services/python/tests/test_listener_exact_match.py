@@ -4,8 +4,10 @@
 - A reconnect closes an open blip only when its client_id equals the dropped
   socket's client_id. No oldest-open fallback.
 - When the same client_id attaches again while its old socket is still listed
-  (loss not yet detected), the hub retires the old socket: opens a
-  detected_by="replaced" blip and closes it immediately with the new socket.
+  (loss not yet detected), the hub probes the old socket first
+  (docs/prd/listener-replace-probe.md). A silent old socket (FakeWS never
+  answers) is retired after the probe timeout: a detected_by="replaced" blip
+  that the new socket closes at once. AC-5 tests shorten that timeout.
 
 FakeWS / FakeRecorder / RecordingSink follow test_listener_alert.py:36-106,
 kept local for test independence.
@@ -17,6 +19,7 @@ from collections import deque
 from prometheus_client import REGISTRY
 from starlette.websockets import WebSocketState
 
+import src.ws.websocket as websocket_mod
 from src.ws.websocket import WebSocketHub, _OpenBlip
 
 DROP_PREFIXES = ("🔴", "🟠", "⚪")
@@ -121,6 +124,17 @@ def _drops(texts: list[str]) -> list[str]:
 async def _drop_1006(hub: WebSocketHub, ws, session_id: str) -> None:
     ws.client_disconnect()
     await hub.handle_client_disconnect(session_id, ws, close_code=1006)
+    await _drain()
+
+
+def _short_probe(monkeypatch) -> None:
+    # Old socket's liveness probe (listener-replace-probe) waits this long
+    # before retiring a silent socket; FakeWS never answers, so it is "dead".
+    monkeypatch.setattr(websocket_mod, "_REPLACE_PROBE_TIMEOUT_SECONDS", 0.05)
+
+
+async def _wait_probe() -> None:
+    await asyncio.sleep(0.2)
     await _drain()
 
 
@@ -286,8 +300,9 @@ async def test_ac4_empty_client_id_does_not_take_supplied_devices_blip():
 
 
 # AC-5
-async def test_ac5_same_client_id_attach_replaces_still_listed_socket():
+async def test_ac5_same_client_id_attach_replaces_still_listed_socket(monkeypatch):
     # Arrange
+    _short_probe(monkeypatch)
     hub, rec, sink = _new_hub()
     ws1 = FakeWS()
     await _attach(hub, ws1, "s1", client_id=DEV_X)
@@ -296,7 +311,7 @@ async def test_ac5_same_client_id_attach_replaces_still_listed_socket():
     # Act
     ws2 = FakeWS()
     cid = await _attach(hub, ws2, "s1", client_id=DEV_X)
-    await _drain()
+    await _wait_probe()
     # Assert
     assert cid == DEV_X
     assert rec.disconnects == [{
@@ -324,12 +339,13 @@ async def test_ac5_same_client_id_attach_replaces_still_listed_socket():
 
 
 # AC-5 (continued): the replaced blip is already closed, so detach abandons nothing
-async def test_ac5_detach_after_replacement_abandons_nothing():
+async def test_ac5_detach_after_replacement_abandons_nothing(monkeypatch):
     # Arrange
+    _short_probe(monkeypatch)
     hub, rec, sink = _new_hub()
     await _attach(hub, FakeWS(), "s1", client_id=DEV_X)
     await _attach(hub, FakeWS(), "s1", client_id=DEV_X)
-    await _drain()
+    await _wait_probe()
     # Act
     await hub.detach("s1")
     await _drain()
@@ -342,8 +358,9 @@ async def test_ac5_detach_after_replacement_abandons_nothing():
 
 # AC-5 (boundary): only the same device is retired; the reconnect count is
 # taken after the replacement (ws_y + new ws_x = 2, not 3)
-async def test_ac5_replacement_keeps_other_devices_and_counts_after_retire():
+async def test_ac5_replacement_keeps_other_devices_and_counts_after_retire(monkeypatch):
     # Arrange
+    _short_probe(monkeypatch)
     hub, rec, sink = _new_hub()
     ws_x1, ws_y = FakeWS(), FakeWS()
     await _attach(hub, ws_x1, "s1", client_id=DEV_X)
@@ -352,7 +369,7 @@ async def test_ac5_replacement_keeps_other_devices_and_counts_after_retire():
     # Act
     ws_x2 = FakeWS()
     await _attach(hub, ws_x2, "s1", client_id=DEV_X)
-    await _drain()
+    await _wait_probe()
     # Assert
     assert [d["client_id"] for d in rec.disconnects] == [DEV_X]
     assert sink.texts[-1].startswith("🟢 복귀")
@@ -366,32 +383,35 @@ async def test_ac5_replacement_keeps_other_devices_and_counts_after_retire():
 
 # AC-5 (boundary): the retired socket leaves the language channel, so
 # broadcasts reach only the new socket and are not counted as lost
-async def test_ac5_broadcast_after_replacement_reaches_only_new_socket():
+async def test_ac5_broadcast_after_replacement_reaches_only_new_socket(monkeypatch):
     # Arrange
+    _short_probe(monkeypatch)
     hub, rec, sink = _new_hub()
     ws1, ws2 = FakeWS(), FakeWS()
     await _attach(hub, ws1, "s1", client_id=DEV_X)
     await _attach(hub, ws2, "s1", client_id=DEV_X)
-    await _drain()
+    await _wait_probe()
     # Act
     await hub.broadcast_to_session("s1", {"sentence": "m1"})
     await _drain()
     # Assert
     assert ws2.sent == ["m1"]
-    assert ws1.sent == []
+    # The retired socket only ever saw the liveness probe's ping
+    assert ws1.sent == ["{'type': 'ping'}"]
     assert all(ws1 not in peers for peers in hub._channels.values())
     await _teardown(hub)
 
 
 # AC-5 (boundary): per-session gauge reflects the count after replacement
-async def test_ac5_session_listener_gauge_is_one_after_replacement():
+async def test_ac5_session_listener_gauge_is_one_after_replacement(monkeypatch):
     # Arrange
+    _short_probe(monkeypatch)
     sid = "gauge-replace-s1"
     hub, rec, sink = _new_hub()
     await _attach(hub, FakeWS(), sid, client_id=DEV_X)
     # Act
     await _attach(hub, FakeWS(), sid, client_id=DEV_X)
-    await _drain()
+    await _wait_probe()
     # Assert
     value = REGISTRY.get_sample_value(
         "neemba_hub_session_listeners", {"sessionId": sid})
