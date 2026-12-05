@@ -16,7 +16,6 @@ from tests.test_separator_dedup import A, B, C, push_sentences
 from tests.test_separator_pipeline import (
     FakePusher,
     eventually,
-    simple_split,
 )
 
 
@@ -38,11 +37,8 @@ class RecordingTranslator:
 
 
 def make_separator(translator, context_sentences: int = 8) -> SentenceSeparator:
-    with mock.patch('src.separator.kss_separator.Kss'):
-        separator = SentenceSeparator(translator, FakePusher(),
-                                      context_sentences=context_sentences)
-    separator.splitter = simple_split
-    return separator
+    return SentenceSeparator(translator, FakePusher(),
+                             context_sentences=context_sentences)
 
 
 def numbered(n: int) -> list[str]:

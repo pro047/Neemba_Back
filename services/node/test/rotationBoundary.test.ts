@@ -128,48 +128,52 @@ describe("InterimChunkOrchestrator — boundary resets", () => {
   const texts = () => nonEmpty().map((e) => e.transcriptText);
   const segmentIds = () => nonEmpty().map((e) => e.segmentId);
 
-  it("does not diff texts across a segment boundary", async () => {
+  // sentence-boundary-latch: the orchestrator now publishes confirmed
+  // sentences, and an unconfirmed tail goes out on segment change or after
+  // 2000ms of silence. The reset guarantees below still hold for the latch.
+
+  it("does not align texts across a segment boundary", async () => {
     await orchestrator.onSttResult(sttResult("안녕하세요 여러분", 1));
     await vi.advanceTimersByTimeAsync(100);
 
     // New segment: shares the prefix "안녕하" with the old text — a
-    // cross-segment diff would corrupt it to "신가요".
+    // cross-segment alignment would cut it or drop it.
     await orchestrator.onSttResult(sttResult("안녕하신가요", 2));
+    await vi.advanceTimersByTimeAsync(2_000);
 
     expect(texts()).toEqual(["안녕하세요 여러분", "안녕하신가요"]);
     expect(segmentIds()).toEqual([1, 2]);
   });
 
-  it("flushes deltas still queued under the old segment at the boundary", async () => {
-    await orchestrator.onSttResult(sttResult("안녕하세요", 1));
-    // Within the 50ms throttle window: this delta stays in the queue.
-    await vi.advanceTimersByTimeAsync(10);
-    await orchestrator.onSttResult(sttResult("안녕하세요 여러분", 1));
+  it("flushes the old segment's unconfirmed tail under the old segment at the boundary", async () => {
+    await orchestrator.onSttResult(sttResult("안녕하세요. 여러분", 1));
 
-    // Boundary: the queued " 여러분" must go out under segment 1.
+    // Boundary: the unconfirmed "여러분" must go out under segment 1.
     await vi.advanceTimersByTimeAsync(10);
     await orchestrator.onSttResult(sttResult("다음 세그먼트입니다", 2));
     await vi.advanceTimersByTimeAsync(100);
-    await orchestrator.onSttResult(sttResult("다음 세그먼트입니다 여러분", 2));
+    await orchestrator.onSttResult(sttResult("다음 세그먼트입니다. 여러분", 2));
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(texts()).toEqual([
-      "안녕하세요",
-      " 여러분",
-      "다음 세그먼트입니다 여러분",
+      "안녕하세요.",
+      "여러분",
+      "다음 세그먼트입니다.",
     ]);
     expect(segmentIds()).toEqual([1, 1, 2]);
   });
 
-  it("resets the delta baseline after a final so the next utterance is not diffed", async () => {
+  it("resets the latch after a final so the next utterance is not aligned to it", async () => {
     await orchestrator.onSttResult(sttResult("안녕하세요", 1));
     await vi.advanceTimersByTimeAsync(100);
     await orchestrator.onSttResult(sttResult("안녕하세요 여러분", 1, true));
     await vi.advanceTimersByTimeAsync(100);
 
-    // Next utterance shares the "안녕하" prefix: without the reset the diff
-    // would publish a corrupted "신가요".
+    // Next utterance shares the "안녕하" prefix: without the reset the latch
+    // would treat it as already-confirmed text and drop it.
     await orchestrator.onSttResult(sttResult("안녕하신가요", 1));
+    await vi.advanceTimersByTimeAsync(2_000);
 
-    expect(texts()).toEqual(["안녕하세요", " 여러분", "안녕하신가요"]);
+    expect(texts()).toEqual(["안녕하세요 여러분", "안녕하신가요"]);
   });
 });

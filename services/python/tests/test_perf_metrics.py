@@ -7,34 +7,19 @@
 """
 import asyncio
 import time
-from unittest import mock
 
 from prometheus_client import REGISTRY
 
+from src.dto.translationDto import TranslationRequestDto
 from src.monitoring import metrics
 from src.separator.kss_separator import (
     PendingSentence,
-    SegmentState,
     SentenceSeparator,
 )
 
 
 def sample(name: str) -> float | None:
     return REGISTRY.get_sample_value(name)
-
-
-def simple_split(text: str) -> list[str]:
-    """Minimal KSS stand-in: sentences end at a period."""
-    out: list[str] = []
-    buf = ''
-    for ch in text:
-        buf += ch
-        if ch == '.':
-            out.append(buf)
-            buf = ''
-    if buf.strip():
-        out.append(buf)
-    return out
 
 
 class FakePusher:
@@ -78,9 +63,7 @@ class DepthProbingTranslator:
 
 
 def make_separator(translator) -> SentenceSeparator:
-    # Patch Kss so constructing the separator needs no real KSS model.
-    with mock.patch('src.separator.kss_separator.Kss'):
-        return SentenceSeparator(translator, FakePusher())
+    return SentenceSeparator(translator, FakePusher())
 
 
 def pending(text: str) -> PendingSentence:
@@ -141,20 +124,21 @@ async def test_queue_depth_is_recorded_as_each_sentence_is_drained():
     assert translator.observed == [2.0, 1.0, 0.0]
 
 
+# AC-24
 async def test_queue_depth_is_visible_before_any_translation_runs():
     # 유입 폭증은 push 쪽 샘플만으로는 안 보인다 — 소비가 시작되기 전에
-    # 생산 쪽이 값을 올려야 "유입 > 처리" 판정이 가능하다.
+    # 생산 쪽이 값을 올려야 "유입 > 처리" 판정이 가능하다. KSS 가 빠진 뒤의
+    # 생산 쪽은 메시지 1개를 문장 1개로 넣는 _store_text_loop 이다.
     separator = make_separator(SlowTranslator())
-    separator.splitter = simple_split
     metrics.set_sentence_queue_depth(0)
-    await separator.state_queue.put(SegmentState(
-        buffer='첫 문장. 둘째 문장.', session_id='s1', segment_id=1,
-        force_closed=True,
-    ))
+    for sequence, text in enumerate(['첫 문장입니다.', '둘째 문장입니다.'], start=1):
+        await separator.offer(TranslationRequestDto(
+            's1', 1, sequence, text, 'en-US', 'ko-KR', 0.9))
 
-    await run_until(separator._flush,
+    await run_until(separator._store_text_loop,
                     lambda: separator.sentence_queue.qsize() == 2)
 
+    assert separator.sentence_queue.qsize() == 2
     assert sample('neemba_sentence_queue_depth') == 2.0
 
 
