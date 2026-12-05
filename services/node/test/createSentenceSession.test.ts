@@ -171,3 +171,23 @@ describe("createSentenceSession — no heuristic gate on interims", () => {
     );
   });
 });
+
+describe("createSentenceSession — final is never swallowed (regression 2026-12-05)", () => {
+  // dev 재송출 실측: final 35개 중 9개가 마지막 통과 interim 과 같은 키·같은 텍스트였고,
+  // 그중 4개의 마지막 문장이 발행되지 않았다. 새 구조는 마지막 문장을 final 에 맡긴다.
+  it("직전 interim 과 같은 키·같은 텍스트의 final 도 isFinal=true 로 전달되어야 한다", () => {
+    // Arrange
+    const onSentence = vi.fn();
+    const session = createSentenceSession(onSentence);
+    const text = "나에게 일거리를 주셔서 감사합니다. 몸이 아픈 사람은 나에게 병들게 하셔도 감사합니다.";
+
+    // Act
+    session.handleInterim(interim({ transcriptText: text, resultEndTimeMs: 30 }));
+    session.handleInterim(interim({ transcriptText: text, resultEndTimeMs: 30, isFinal: true }));
+
+    // Assert
+    expect(onSentence).toHaveBeenCalledTimes(2);
+    expect(onSentence.mock.calls[1][1]).toBe(true);
+    expect(onSentence.mock.calls[1][0]).toBe(text);
+  });
+});

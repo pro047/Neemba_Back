@@ -30,7 +30,10 @@ export function createSentenceSession(
       if (!text) return;
 
       const key = `${sessionId} : ${segmentId} : ${endTimeMilliseconds}`;
-      if (lastTextByKey.get(key) === text) return;
+      // A final must always reach the latch: it carries the utterance's last
+      // sentence, and Google often sends it with the same key and text as the
+      // last interim.
+      if (!isFinal && lastTextByKey.get(key) === text) return;
       lastTextByKey.set(key, text);
 
       onSentence(
