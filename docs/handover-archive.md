@@ -906,3 +906,31 @@ TTS 로 합성한 한국어 8.3초("남유다 왕국의 히스기야 왕은 여�
 - **실측**: 세션 `03c349bc`, 청취자 1명. 세션 시작 직후 heartbeat 오탐 없음. 10:58:54 ffmpeg `DTS … invalid dropping` → 10:59:13~11:00:01 원문 0건(48초) → 10:59:58 `Stt resuming` 자동 복구(`ffmpeg_stale_total` +4). DTS 4,291,707,478 이 2³² 근처라 송출 타임스탬프 경계·OBS 재연결 가설(추정). `ws_blips` 오늘 0행 — 청취자 순단 없음
 - **변경**: `docs/observation-2026-11-29.md` 신규(로컬 전용) · 로그 `~/neemba-logs/2026-11-29/` · SG 임시 룰 `sgr-01b7e7ac173590ec8`(59.1.166.1/32) 열고 회수, describe 0건 · 메모리 `korean-after-english-context.md`(영어 도구 출력 뒤 영어로 답한 일이 반복돼 사용자 지적)
 - **검증**: 코드 변경 없음
+
+<!-- 2026-12-04 이동 (/done) -->
+## 7. 최신 스트림 — 2026-11-29: release #124·#126 prod 배포 · 같은 기기 재접속 probe 교체 · monitor 무장 조건 정비 (resolved)
+
+**요청**: `/next` → "전부 같이 병합해서 배포" → `/code-review high` 로 #122 important 2건 발견 → B안(항상 probe) 파이프라인 → 배포 → Discord 에 찍힌 NATS 5분 26초 확인 → 큐 16번 처리·nats_down 복구 지연 묶어 파이프라인 → 재배포
+
+**결정**: §3 #11~#13. 그 밖에 사용자 y/지시로 — SG 22 임시 개방·회수 5회(rule id 로 회수, 매번 describe 0건 확인) · dev 실물 Discord 를 prod 채널로 · `ENV_PROD` 의 `MONITOR_NO_LISTENER_THRESHOLD` 삭제(사용자) · 기존 테스트 기대값 변경은 별도 커밋(`448c09b`) · D:190 은 전제 불성립으로 생략(python 재시작 후 세션이 같은 id 로 돌아오지 않는다 — node 가 [시작] 때만 등록, `rtmp.ts:233`·`mic.ts:76`, 코드 확인)
+
+**변경**
+- PR #123 (`848f07a` PRD · `496dc6c` probe 교체·allowed_mentions · `448c09b` 기존 테스트 대기·기대값 · `e7c81a0` PRD 결정) → develop `4884e7f` → release PR #124 → main → deploy run `46241706299` success
+- PR #125 (`1b6cc61` PRD · `8c3f94f` monitor 무장·복구 판정 · `64f01a1` PRD 결정) → develop `a4b11d4` → release PR #126 → main `102cb79` → deploy run `46246981470` success
+- #122 는 15:19 KST 에 이미 develop 병합돼 있었다(`016ac7a`, 사용자 계정) — 리뷰 수정은 #123 로 다시 올렸다
+- sap 파이프라인 2회 주행(listener-replace-probe: 설계 게이트 D:219·220 예 → DONE / monitor-alert-arming: D:138·139 예 · D:140 아니오 → 되감기 1회 → DONE), 장부·보관은 `~/.local/state/sap/`
+
+**지뢰**: §5 "2026-11-29 추가" 아래 6줄
+
+**실측**
+- 배포 전 로그 회수: `~/neemba-logs/pre-release-2026-11-29/` (컨테이너 13개 전량) — "다음 SSH 접속 때 먼저 할 것" ①③④⑤ 해소
+- mvp-c9 의 06:26·06:28Z `mic/start` 타임아웃은 서버에 도착하지 않았다(nginx 에 줄·499 없음) — 기기 경로(DNS·연결) 쪽 추정
+- 06:02Z 기기 잠금 시험(배포 전 코드): 앱 dart:io 가 15초 ping 무응답으로 1001 판정 → 서버는 10초 뒤 1006 drop → 5분 40초 뒤 복귀 땐 명부에 옛 소켓 없음 → half-open 은 약 10초
+- dev 실물(probe): 살아 있는 같은 기기 소켓 2개 유지·접속 2건 / 무응답 옛 소켓은 5.0초 뒤 1000 교체·복귀 1건·80초간 뒤늦은 🔴 0건 / `clientId=@here` → "기기 here" — Discord 도착 사용자 확인
+- prod: `0004_client_diagnostics` 08:19:55Z 적용 · `listener-alert: webhook configured` · 08:24:20Z 실기기 🟢 접속 · monitor `NO_LISTENER_SECONDS 600`·env 0개
+- NATS 알림: 실제 단절 08:19:26~08:20:09.6Z(약 44초)인데 복구는 08:24:52Z — gate `active` 가 세션 없을 때 복구 판정도 건너뛴 탓(`monitor.py` evaluate gate 분기). #125 로 수정
+- foreground service 앱 잠금 5분(08:27:04~08:32:04Z): 서버·앱 양쪽 끊김 0건. 08:32:23 1005 는 Stop 이 아니라 MIC 탭 이동 정리
+
+**안 한 것**: 수요 예배 실물 확인(D:187·큐 19번 실기기) · D:188(다음 배포) · `allowed_mentions` 단독 차단 검증 · `stt_paused 복구 (지속 19분 37초)` 원인 · nit 6건(#122 리뷰) · `ws_blips` 9/20 대조
+
+**검증**: 코드는 sap 검증 게이트 green 2회(`.venv/bin/python -m pytest -q`·`npm test`·`npx tsc --noEmit`, 종료 0) + GitHub CI(node-test·python-test) SUCCESS + deploy.yml test 잡 success. 이 문서 변경은 코드 변경 없음

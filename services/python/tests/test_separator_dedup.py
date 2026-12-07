@@ -22,7 +22,6 @@ from tests.test_separator_pipeline import (
     FakePusher,
     eventually,
     make_separator,
-    simple_split,
 )
 from tests.test_separator_segments import dto
 
@@ -45,7 +44,7 @@ async def push_sentences(separator: SentenceSeparator, texts: list[str],
 
 async def test_replayed_span_drops_every_sentence_after_the_first():
     pusher = FakePusher()
-    separator = make_separator(simple_split, pusher=pusher)
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
         await push_sentences(separator, [A, B, C])
@@ -64,7 +63,7 @@ async def test_replayed_span_drops_every_sentence_after_the_first():
 
 async def test_speaker_repeating_one_sentence_is_never_dropped():
     pusher = FakePusher()
-    separator = make_separator(simple_split, pusher=pusher)
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
         # A refrain: the same line over and over, never a walk through history.
@@ -77,7 +76,7 @@ async def test_speaker_repeating_one_sentence_is_never_dropped():
 
 async def test_short_sentences_are_exempt():
     pusher = FakePusher()
-    separator = make_separator(simple_split, pusher=pusher)
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
         # `아멘`/`감사합니다` land in this order all service long; dropping them
@@ -90,7 +89,7 @@ async def test_short_sentences_are_exempt():
 
 async def test_history_is_isolated_per_session():
     pusher = FakePusher()
-    separator = make_separator(simple_split, pusher=pusher)
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
         await push_sentences(separator, [A, B], session_id='session-1')
@@ -106,7 +105,7 @@ async def test_history_is_isolated_per_session():
 
 async def test_close_session_releases_history():
     pusher = FakePusher()
-    separator = make_separator(simple_split, pusher=pusher)
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
         await push_sentences(separator, [A, B])
@@ -123,7 +122,7 @@ async def test_close_session_releases_history():
 
 async def test_idle_session_history_is_reclaimed():
     pusher = FakePusher()
-    separator = make_separator(simple_split, pusher=pusher)
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
         await push_sentences(separator, [A, B])
@@ -144,7 +143,7 @@ async def test_idle_session_history_is_reclaimed():
 
 async def test_dropped_sentence_increments_the_counter():
     pusher = FakePusher()
-    separator = make_separator(simple_split, pusher=pusher)
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
         before = REGISTRY.get_sample_value(

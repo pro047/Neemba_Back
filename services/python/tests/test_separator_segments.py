@@ -1,17 +1,13 @@
-"""P0 #2 (Python side): segment rotation must not orphan buffered text.
+"""P0 #2 (Python side): segment rotation must not lose or merge text.
 
-When a new segment for the same session appears (285s stream rotation), the
-old segment's stream is gone for good — its buffered, unfinished sentence must
-be force-flushed instead of sitting in ``state_by_key`` forever (text loss +
-memory leak).
+Before sentence-boundary-latch the separator buffered each segment's
+unfinished sentence and force-flushed it when a new segment appeared. Node now
+confirms sentences and flushes the old segment's tail itself, so the separator
+keeps no per-segment buffer: every message is pushed as-is, in arrival order,
+under its own segment — a rotation has nothing left to orphan.
 """
 from src.dto.translationDto import TranslationRequestDto
-from tests.test_separator_pipeline import (
-    FakePusher,
-    eventually,
-    make_separator,
-    simple_split,
-)
+from tests.test_separator_pipeline import eventually, make_separator
 
 
 def dto(text: str, segment_id: int, sequence: int,
@@ -20,46 +16,56 @@ def dto(text: str, segment_id: int, sequence: int,
         session_id, segment_id, sequence, text, 'en-US', 'ko-KR', 0.9)
 
 
-async def test_new_segment_flushes_previous_segment_buffer():
-    pusher = FakePusher()
-    separator = make_separator(simple_split, pusher=pusher)
+class SegmentRecordingPusher:
+    def __init__(self) -> None:
+        self.pushed: list[tuple[str | None, str | None, int | None]] = []
+
+    async def push_to_client(self, push_text, sequence, *, source_text=None,
+                             session_id=None, segment_id=None, source_lang=None,
+                             target_lang=None, confidence=None):
+        self.pushed.append((source_text, session_id, segment_id))
+
+
+async def test_rotation_pushes_each_segment_message_as_is_in_order():
+    # Arrange
+    pusher = SegmentRecordingPusher()
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
-        # Unfinished sentence: stays buffered under (session-1, segment 1).
+        # Act: an unfinished tail (node's segment flush) then the new segment.
         await separator.offer(dto('미완성 문장', segment_id=1, sequence=1))
-        assert await eventually(
-            lambda: separator.state_by_key.get(('session-1', 1)) is not None
-            and separator.state_by_key[('session-1', 1)].buffer != '')
-
-        # Rotation: segment 2 appears for the same session.
+        pushed_before_rotation = await eventually(
+            lambda: len(pusher.pushed) == 1, timeout=1.0)
         await separator.offer(dto('새 세그먼트 문장입니다.', segment_id=2, sequence=2))
 
-        assert await eventually(lambda: len(pusher.pushed) >= 2)
-        assert '미완성 문장' in pusher.sources()
-        assert '새 세그먼트 문장입니다.' in pusher.sources()
-        # The orphaned key must be gone (memory leak fix).
-        assert ('session-1', 1) not in separator.state_by_key
+        # Assert: the tail did not wait for the rotation, and nothing merged.
+        assert pushed_before_rotation
+        assert await eventually(lambda: len(pusher.pushed) == 2)
+        assert pusher.pushed == [
+            ('미완성 문장', 'session-1', 1),
+            ('새 세그먼트 문장입니다.', 'session-1', 2),
+        ]
     finally:
         await separator.stop()
 
 
 async def test_other_sessions_are_untouched_by_segment_rotation():
-    pusher = FakePusher()
-    separator = make_separator(simple_split, pusher=pusher)
+    # Arrange
+    pusher = SegmentRecordingPusher()
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
+        # Act
         await separator.offer(
             dto('세션 A 미완성', segment_id=1, sequence=1, session_id='session-A'))
-        assert await eventually(
-            lambda: ('session-A', 1) in separator.state_by_key
-            and separator.state_by_key[('session-A', 1)].buffer != '')
-
-        # A rotation in session B must not flush session A's buffer.
         await separator.offer(
             dto('세션 B 문장입니다.', segment_id=2, sequence=1, session_id='session-B'))
 
-        assert await eventually(lambda: '세션 B 문장입니다.' in pusher.sources())
-        assert ('session-A', 1) in separator.state_by_key
-        assert '세션 A 미완성' not in pusher.sources()
+        # Assert: each message keeps its own session and segment.
+        assert await eventually(lambda: len(pusher.pushed) == 2, timeout=1.0)
+        assert pusher.pushed == [
+            ('세션 A 미완성', 'session-A', 1),
+            ('세션 B 문장입니다.', 'session-B', 2),
+        ]
     finally:
         await separator.stop()

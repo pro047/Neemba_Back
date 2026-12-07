@@ -27,23 +27,27 @@ describe("InterimChunkOrchestrator — publish failures stay contained", () => {
     sessionId: "session-1",
   });
 
-  it("resolves even when publish rejects, including the trailing timer path", async () => {
+  it("resolves even when publish rejects, including the silence timer path", async () => {
+    let publishCalls = 0;
     const orchestrator = new InterimChunkOrchestrator({
       publish: async () => {
+        publishCalls += 1;
         throw new Error("nats publish timeout");
       },
       start: async () => {},
       stop: async () => {},
     });
 
+    // A confirmed sentence publishes on the call itself.
     await expect(
-      orchestrator.onSttResult(sttResult("안녕하세요"))
+      orchestrator.onSttResult(sttResult("안녕하세요. 여러분"))
     ).resolves.toBeUndefined();
 
-    // The trailing debounce timer also calls publishSpan — advancing it must
-    // not surface an unhandled rejection either (vitest fails the test if
-    // one escapes).
-    await vi.advanceTimersByTimeAsync(400);
+    // The 2000ms silence timer publishes the tail — advancing it must not
+    // surface an unhandled rejection either (vitest fails the test if one
+    // escapes).
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(publishCalls).toBe(2);
   });
 
   it("keeps the queue and retries when the publisher start fails once", async () => {
@@ -60,18 +64,19 @@ describe("InterimChunkOrchestrator — publish failures stay contained", () => {
       stop: async () => {},
     });
 
-    // First result: start() fails — must not reject, text must not be lost.
+    // First result: start() fails — must not reject, the confirmed sentence
+    // must not be lost.
     await expect(
-      orchestrator.onSttResult(sttResult("안녕하세요"))
+      orchestrator.onSttResult(sttResult("안녕하세요. 여러분"))
     ).resolves.toBeUndefined();
     expect(published).toEqual([]);
 
-    // Second result: start() succeeds and the retained text ships too.
+    // Second result: start() succeeds and the retained sentence ships first.
     await vi.advanceTimersByTimeAsync(100);
-    await orchestrator.onSttResult(sttResult("안녕하세요 여러분"));
+    await orchestrator.onSttResult(sttResult("안녕하세요. 여러분 반갑습니다. 오늘"));
+    await vi.advanceTimersByTimeAsync(0);
 
-    expect(published.join("")).toContain("안녕하세요");
-    expect(published.join("")).toContain("여러분");
+    expect(published).toEqual(["안녕하세요.", "여러분 반갑습니다."]);
   });
 });
 
