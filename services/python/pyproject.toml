@@ -10,7 +10,6 @@ dependencies = [
   "uvicorn[standard]==0.30.6",
   "websockets==13.0",
   "prometheus-client==0.20.0",
-  "kss==6.0.5",
   "nats-py>=2.8.0",
   "pydantic==2.8.2",
   "pydantic-settings>=2.4.0",
