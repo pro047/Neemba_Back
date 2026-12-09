@@ -10,7 +10,10 @@ async def build(hub: WebSocketHub, separator: SentenceSeparator, nats_config: di
         stream_name=nats_config["nats_stream_name"],
         consumer_name=nats_config["nats_consumer_name"],
         separator=separator,
-        worker_concurrency=5,
+        # 1: worker_concurrency is also the fetch batch, and nats-py holds a
+        # delivered message until the batch fills or the 5s timeout passes.
+        # Translation is serial in the separator, so more workers add no speed.
+        worker_concurrency=1,
     )
 
     await consumer.connect()

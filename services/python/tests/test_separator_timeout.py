@@ -1,95 +1,88 @@
-"""Timeout flush + session-stop cleanup for the sentence separator.
+"""No timeout wait + session-stop cleanup for the sentence separator.
 
-Without a timeout, an unfinished sentence (no closing ending/punctuation)
-waits in the buffer indefinitely — the speaker's last words of a pause never
-reach the app. And a stopped session's buffers linger in ``state_by_key``
-forever (audit M4).
+Before sentence-boundary-latch an unfinished sentence (no closing ending or
+punctuation) sat in a buffer until a 2s sweeper force-flushed it. Node now owns
+the 2s silence flush, so the separator must push every message at once — a
+second wait here would stack on node's and delay the speaker's last words.
+A stopped session must still release its per-session state (audit M4), now
+only the dedup and context histories.
 """
-from unittest import mock
-
 from src.separator.kss_separator import SentenceSeparator
-from tests.test_separator_pipeline import (
-    FakePusher,
-    FakeTranslator,
-    eventually,
-    simple_split,
-)
+from tests.test_separator_dedup import A, B
+from tests.test_separator_pipeline import FakePusher, eventually, make_separator
 from tests.test_separator_segments import dto
 
 
-def make_separator(timeout: float, pusher: FakePusher) -> SentenceSeparator:
-    with mock.patch('src.separator.kss_separator.Kss'):
-        separator = SentenceSeparator(
-            FakeTranslator(), pusher, flush_timeout_seconds=timeout)
-    separator.splitter = simple_split
-    return separator
-
-
-async def test_unfinished_buffer_flushes_after_timeout():
+async def test_unfinished_text_is_pushed_without_a_timeout_wait():
+    # Arrange
     pusher = FakePusher()
-    separator = make_separator(timeout=0.15, pusher=pusher)
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
-        # No closing ending and no punctuation: without the timeout this
-        # would sit in the buffer forever.
+        # Act: no closing ending and no punctuation.
         await separator.offer(dto('타임아웃 미완성 문장', segment_id=1, sequence=1))
 
-        assert await eventually(lambda: '타임아웃 미완성 문장' in pusher.sources())
-        # The segment stays usable for future deltas (key kept, buffer empty).
-        state = separator.state_by_key.get(('session-1', 1))
-        assert state is not None and state.buffer.strip() == ''
+        # Assert: well inside the old 2s sweeper window.
+        assert await eventually(
+            lambda: pusher.sources() == ['타임아웃 미완성 문장'], timeout=0.5)
     finally:
         await separator.stop()
 
 
-async def test_timeout_flush_repeats_for_subsequent_text():
+async def test_consecutive_unfinished_texts_each_push_once_in_order():
+    # Arrange
     pusher = FakePusher()
-    separator = make_separator(timeout=0.15, pusher=pusher)
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
+        # Act
         await separator.offer(dto('첫 미완성', segment_id=1, sequence=1))
-        assert await eventually(lambda: '첫 미완성' in pusher.sources())
-
-        # The one-shot force_closed mark must not leak into normal flow:
-        # a later unfinished delta gets its own timeout flush.
         await separator.offer(dto('둘째 미완성', segment_id=1, sequence=2))
-        assert await eventually(lambda: '둘째 미완성' in pusher.sources())
+
+        # Assert: two messages, two pushes — never merged into one.
+        assert await eventually(lambda: len(pusher.pushed) == 2, timeout=1.0)
         assert pusher.sources() == ['첫 미완성', '둘째 미완성']
     finally:
         await separator.stop()
 
 
-async def test_closed_sentences_still_flush_immediately():
+async def test_closed_sentences_still_push_immediately():
+    # Arrange
     pusher = FakePusher()
-    # Long timeout: an immediate flush proves the normal path does not wait.
-    separator = make_separator(timeout=5.0, pusher=pusher)
+    separator = make_separator(pusher=pusher)
     await separator.start()
     try:
+        # Act
         await separator.offer(dto('바로 나갑니다.', segment_id=1, sequence=1))
-        assert await eventually(lambda: '바로 나갑니다.' in pusher.sources())
+
+        # Assert
+        assert await eventually(
+            lambda: pusher.sources() == ['바로 나갑니다.'], timeout=0.5)
     finally:
         await separator.stop()
 
 
-async def test_close_session_flushes_and_removes_only_that_session():
+async def test_close_session_pushes_nothing_and_clears_only_that_session():
+    # Arrange
     pusher = FakePusher()
-    separator = make_separator(timeout=5.0, pusher=pusher)
+    separator: SentenceSeparator = make_separator(pusher=pusher)
     await separator.start()
     try:
         await separator.offer(
-            dto('종료 세션 미완성', segment_id=1, sequence=1, session_id='session-stop'))
+            dto(A, segment_id=1, sequence=1, session_id='session-stop'))
         await separator.offer(
-            dto('생존 세션 미완성', segment_id=1, sequence=1, session_id='session-live'))
-        assert await eventually(
-            lambda: ('session-stop', 1) in separator.state_by_key
-            and ('session-live', 1) in separator.state_by_key)
+            dto(B, segment_id=1, sequence=1, session_id='session-live'))
+        assert await eventually(lambda: len(pusher.pushed) == 2)
 
+        # Act
         await separator.close_session('session-stop')
+        await eventually(lambda: False, timeout=0.2)
 
-        assert await eventually(lambda: '종료 세션 미완성' in pusher.sources())
-        assert ('session-stop', 1) not in separator.state_by_key
-        # The other session is untouched: key intact, nothing pushed.
-        assert ('session-live', 1) in separator.state_by_key
-        assert '생존 세션 미완성' not in pusher.sources()
+        # Assert: no tail to flush any more, and the other session is intact.
+        assert pusher.sources() == [A, B]
+        assert 'session-stop' not in separator.context_history
+        assert 'session-stop' not in separator.dedup_history
+        assert 'session-live' in separator.context_history
+        assert 'session-live' in separator.dedup_history
     finally:
         await separator.stop()

@@ -3,22 +3,27 @@ import type {
   PublishEvent,
   TranscriptPublisherPort,
 } from "../ports/transcriptPublisher.js";
+import { SentenceLatch } from "./sentenceLatch.js";
+
+type PendingSentence = {
+  text: string;
+  segmentId: number;
+  sessionId: string;
+};
+
+// A speaker who stops without punctuation (and without a final) would otherwise
+// leave the tail unpublished until they talk again.
+const DEFAULT_SILENCE_FLUSH_MS = 2000;
 
 export class InterimChunkOrchestrator implements IInterfaceOrchestra {
-  private text: string | null = "";
-  private prevText: string | null = "";
+  private readonly latch = new SentenceLatch();
   private currentSegmentId: number | null = null;
   private sequence = 0;
-  private silenceTimer?: NodeJS.Timeout;
-  private trailingTimer: NodeJS.Timeout | null = null;
+  private silenceTimer: NodeJS.Timeout | null = null;
   private publisherStarted = false;
-  private throttleMs: number = 50;
-  private debounceMs: number = 200;
-  private hardLatencMs: number = 300;
-  private maxQueue: number = 300;
-  private lastSentAt: number = 0;
-  private lastInputAt: number = 0;
-  private queue: string[] = [];
+  private readonly silenceFlushMs: number;
+  private queue: PendingSentence[] = [];
+  private draining: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly publisher: TranscriptPublisherPort,
@@ -28,8 +33,11 @@ export class InterimChunkOrchestrator implements IInterfaceOrchestra {
     } = {
       sourceLanguage: "ko-KR",
       targetLanguage: "en-US",
-    }
-  ) {}
+    },
+    options: { silenceFlushMs?: number } = {}
+  ) {
+    this.silenceFlushMs = options.silenceFlushMs ?? DEFAULT_SILENCE_FLUSH_MS;
+  }
 
   async onSttResult(result: {
     transcript: string;
@@ -38,92 +46,61 @@ export class InterimChunkOrchestrator implements IInterfaceOrchestra {
     segmentId: number;
     sessionId: string;
   }) {
-    // Empty transcripts must not touch delta state: overwriting `text` with ""
-    // would make the next result look like a session start and re-publish it
-    // in full (duplication). Bail before mutating.
-    const next = this.normalize(result.transcript);
-    if (!next) return;
+    // Empty transcripts must not touch latch or timer state: they would erase
+    // the tail the silence flush is waiting to ship.
+    const text = this.normalize(result.transcript);
+    if (!text) return;
 
-    const segmentId = result.segmentId;
-    const sessionId = result.sessionId;
+    const { segmentId, sessionId } = result;
+
+    // Everything up to drain() stays synchronous: callers are fire-and-forget,
+    // so an await here would let overlapping results interleave in the latch.
 
     // Segment boundary (stream rotation): texts from different streams must
-    // never be diffed against each other. Ship whatever is still queued
-    // under the old segment, then restart delta tracking from scratch.
+    // never be aligned against each other. Ship the tail under the old
+    // segment, then forget it.
     if (this.currentSegmentId !== null && segmentId !== this.currentSegmentId) {
-      if (this.queue.length > 0) {
-        await this.publishSpan(this.currentSegmentId, sessionId, true);
-      }
-      this.prevText = "";
-      this.text = "";
+      this.enqueue(this.latch.flushPending(), this.currentSegmentId, sessionId);
+      this.latch.reset();
     }
     this.currentSegmentId = segmentId;
 
-    this.prevText = this.text;
-    this.text = next;
-
-    const slice = this.computeDelta(this.prevText, this.text);
-
-    if (slice === "") return;
-
-    this.queue.push(slice);
-    this.lastInputAt = Date.now();
-
+    this.clearSilenceTimer();
     if (result.isFinal) {
-      // A final closes the utterance: Google restarts the next interim from
-      // "", so ship the tail now and reset the diff baseline.
-      if (this.trailingTimer) clearTimeout(this.trailingTimer);
-      await this.publishSpan(segmentId, sessionId, true);
-      this.prevText = "";
-      this.text = "";
-      return;
+      this.enqueue(this.latch.onFinal(text), segmentId, sessionId);
+    } else {
+      this.enqueue(this.latch.onInterim(text), segmentId, sessionId);
+      this.silenceTimer = setTimeout(() => {
+        this.silenceTimer = null;
+        this.enqueue(this.latch.flushPending(), segmentId, sessionId);
+        void this.drain();
+      }, this.silenceFlushMs);
     }
 
-    if (this.lastInputAt - this.lastSentAt >= this.throttleMs) {
-      await this.publishSpan(segmentId, sessionId);
-    }
-
-    if (this.trailingTimer) clearTimeout(this.trailingTimer);
-    this.trailingTimer = setTimeout(async () => {
-      if (Date.now() - this.lastSentAt >= this.hardLatencMs) {
-        await this.publishSpan(segmentId, sessionId);
-      }
-    }, this.debounceMs);
+    await this.drain();
   }
 
+  // Punctuation is kept: it is what marks the sentence boundaries.
   private normalize(text: string) {
-    return text
-      .trim()
-      .replace(/[\s]+/g, " ")
-      .replace(/[.,!?]/g, "");
+    return text.trim().replace(/\s+/g, " ");
   }
 
-  private computeDelta(prevText: string | null, currText: string | null) {
-    if (!currText) return "";
-    if (!prevText) return currText;
-    if (prevText === currText) return "";
-
-    let prefixIdx = 0;
-    const minLength = Math.min(prevText.length, currText.length);
-    while (
-      prefixIdx < minLength &&
-      prevText.charCodeAt(prefixIdx) === currText.charCodeAt(prefixIdx)
-    ) {
-      prefixIdx++;
+  private enqueue(sentences: string[], segmentId: number, sessionId: string) {
+    for (const text of sentences) {
+      this.queue.push({ text, segmentId, sessionId });
     }
+  }
 
-    let prevSuffix = prevText.length - 1;
-    let currSuffix = currText.length - 1;
-    while (
-      prevSuffix >= prefixIdx &&
-      currSuffix >= prefixIdx &&
-      prevText.charCodeAt(prevSuffix) === currText.charCodeAt(currSuffix)
-    ) {
-      prevSuffix--;
-      currSuffix--;
-    }
+  private clearSilenceTimer() {
+    if (this.silenceTimer) clearTimeout(this.silenceTimer);
+    this.silenceTimer = null;
+  }
 
-    return currText.slice(prefixIdx, currSuffix + 1);
+  // One drain at a time: the Python consumer drops seq<=last, so a sentence
+  // overtaken by a later one would be lost.
+  private drain(): Promise<void> {
+    this.draining = this.draining.then(() => this.publishQueued());
+    return this.draining;
   }
 
   private async ensurePublisher() {
@@ -133,51 +110,44 @@ export class InterimChunkOrchestrator implements IInterfaceOrchestra {
     }
   }
 
-  private async publishSpan(segmentId: number, sessionId: string, force = false) {
-    // publishSpan is reached from fire-and-forget callers (STT callback,
-    // trailing timer): any rejection escaping here becomes an unhandled
-    // rejection and kills the whole Node process — every live session.
-    try {
-      await this.ensurePublisher();
-    } catch (err) {
-      // Connection failed: keep the queue intact so the next span retries.
-      console.error("interim publish: publisher start failed", err);
-      return;
-    }
+  // Must never reject: it is reached from fire-and-forget callers (STT
+  // callback, silence timer), where an escaping rejection kills the whole Node
+  // process — every live session.
+  private async publishQueued() {
+    while (this.queue.length > 0) {
+      try {
+        await this.ensurePublisher();
+      } catch (err) {
+        // Connection failed: keep the queue intact so the next call retries.
+        console.error("interim publish: publisher start failed", err);
+        return;
+      }
 
-    // Boundary/final flushes must never be dropped by the rapid-publish
-    // guard: a skipped flush would leave old-segment slices in the queue and
-    // merge them into the next segment's publish.
-    if (!force && Date.now() - this.lastSentAt < 5) return;
+      const sentence = this.queue.shift()!;
+      const event: PublishEvent = {
+        sessionId: sentence.sessionId,
+        segmentId: sentence.segmentId,
+        sequence: ++this.sequence,
+        sourceLanguage: this.languages.sourceLanguage,
+        targetLanguage: this.languages.targetLanguage,
+        sampleRateHz: 16000,
+        transcriptText: sentence.text,
+        createdAt: new Date().toISOString(),
+      };
 
-    const merged = this.queue.join("");
-    this.queue = [];
-    this.lastSentAt = Date.now();
-
-    const chunk: PublishEvent = {
-      sessionId: sessionId,
-      segmentId: segmentId,
-      sequence: ++this.sequence,
-      sourceLanguage: this.languages.sourceLanguage,
-      targetLanguage: this.languages.targetLanguage,
-      sampleRateHz: 16000,
-      transcriptText: merged,
-      createdAt: new Date().toISOString(),
-    };
-
-    try {
-      await this.publisher.publish(chunk);
-    } catch (err) {
-      console.error("interim publish failed, span dropped", err);
+      try {
+        await this.publisher.publish(event);
+      } catch (err) {
+        console.error("interim publish failed, sentence dropped", err);
+      }
     }
   }
 
   async dispose() {
-    if (this.silenceTimer) clearTimeout(this.silenceTimer);
-    // Also the trailing timer: a publish that lands after the buffer stopped
-    // is booked as a drop, and the sidecar reads publish_buffer_dropped with
-    // no grace period — a normal session teardown would raise a NATS alert.
-    if (this.trailingTimer) clearTimeout(this.trailingTimer);
+    // A publish that lands after the buffer stopped is booked as a drop, and
+    // the sidecar reads publish_buffer_dropped with no grace period — a normal
+    // session teardown would raise a NATS alert. So nothing is flushed here.
+    this.clearSilenceTimer();
     await this.publisher.stop?.().catch(() => {});
     console.log("interim orchestra : dispose");
   }
