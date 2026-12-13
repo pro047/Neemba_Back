@@ -514,6 +514,9 @@ class WebSocketHub:
             return
 
         text = str(raw_text)
+        if text.strip() == '':
+            print('hub: skip send, empty sentence')
+            return
 
         async with self._lock:
             # 라이브가 아닌 세션의 번역은 stale → drop (에러B). D3 으로 백로그가
