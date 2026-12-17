@@ -37,6 +37,7 @@ from starlette.websockets import WebSocketState
 
 from src.monitoring import metrics
 from src.ws.blip_recorder import WsBlipRecorder
+from src.ws.listener_lang import resolve_listener_lang
 from src.ws.listener_alert import (
     ListenerAlertSink,
     classify_drop,
@@ -99,8 +100,8 @@ class _Conn:
     """
 
     __slots__ = (
-        "ws", "session_id", "target_lang", "client_id", "send_gate",
-        "keepalive_task", "last_pong_time", "first_pong_received",
+        "ws", "session_id", "target_lang", "lang_code", "client_id",
+        "send_gate", "keepalive_task", "last_pong_time", "first_pong_received",
         "first_ping_sent_time", "probe",
     )
 
@@ -110,10 +111,15 @@ class _Conn:
         session_id: str,
         target_lang: str,
         client_id: str,
+        lang_code: str | None = None,
     ) -> None:
         self.ws = ws
         self.session_id = session_id
+        # Channel key (lowercase). _forget_conn_locked looks the channel up
+        # with it, so it must stay lowercase.
         self.target_lang = target_lang
+        # Canonical casing ("en-US"): what DeepL, pushes and metric labels use.
+        self.lang_code = lang_code or target_lang
         self.client_id = client_id
         self.send_gate = asyncio.Semaphore(1)
         self.keepalive_task: asyncio.Task | None = None
@@ -126,11 +132,19 @@ class _Conn:
 class _OpenBlip:
     """기록 중인 순단 1건. ``task`` 는 insert 를 돌리는 fire-and-forget 태스크."""
 
-    __slots__ = ("task", "client_id", "lost", "opened_at")
+    __slots__ = ("task", "client_id", "lost", "opened_at", "lang")
 
-    def __init__(self, task: "asyncio.Task[int | None]", client_id: str) -> None:
+    def __init__(
+        self,
+        task: "asyncio.Task[int | None]",
+        client_id: str,
+        lang: str = _norm_lang(None),
+    ) -> None:
         self.task = task
         self.client_id = client_id
+        # Channel key of the dropped socket: it only loses sentences that went
+        # out in its own language.
+        self.lang = lang
         self.lost = 0
         # Monotonic, for the reconnect alert's "끊긴 시간". The DB computes its
         # own duration_ms in SQL and never returns it, so this can differ by ms.
@@ -213,34 +227,66 @@ class WebSocketHub:
     ) -> None:
         """세션을 라이브로 등록한다 (`/internal/sessions/start`).
 
-        청취자보다 먼저 불린다 — 첫 소켓이 붙기 전에 언어 채널이 정해져야
-        브로드캐스트가 갈 곳을 안다. 재호출은 언어만 갱신하는 멱등 연산이다.
+        청취자보다 먼저 불린다. 재호출은 멱등이다. ``target_lang`` 은 더 이상
+        소켓의 채널을 정하지 않는다 — 청취자가 ``/ws?lang=`` 으로 직접 고른다.
+        기록(로그)용으로만 남긴다.
         """
         lang = _norm_lang(target_lang)
         async with self._lock:
-            previous = self._sessions.get(session_id)
             self._sessions[session_id] = lang
-            if previous is not None and previous != lang:
-                # 세션의 언어가 바뀌면 옛 채널의 소켓들을 새 채널로 옮긴다.
-                # 안 옮기면 그 소켓들은 등재된 채로 영원히 자막을 못 받는다.
-                self._move_channel_locked(session_id, previous, lang)
             metrics.set_active_session(True)
             metrics.open_session_series(
                 session_id, self._session_listener_count_locked(session_id))
         print('hub: session registered', session_id, lang)
 
-    def _move_channel_locked(
-        self, session_id: str, old_lang: str, new_lang: str
-    ) -> None:
-        peers = self._channels.pop((session_id, old_lang), None)
-        if not peers:
+    def _channel_count_locked(self, session_id: str, lang_key: str) -> int:
+        """이 언어 채널에 등재된 소켓 수. (_lock 보유 전제)"""
+        return sum(
+            1 for c in self._conns.values()
+            if c.session_id == session_id and c.target_lang == lang_key
+        )
+
+    def listening_langs(self, session_id: str) -> list[str]:
+        """지금 듣고 있는 정규 언어 코드들 (정렬·중복 제거). 라이브가 아니면 [].
+
+        락 없이 스냅샷만 본다 (`listener_count` 와 같은 이유). 이 문장 번역과
+        겹친 attach/detach 는 다음 문장부터 반영되면 충분하다.
+        """
+        if session_id not in self._sessions:
+            return []
+        return sorted({
+            c.lang_code for c in list(self._conns.values())
+            if c.session_id == session_id and self._is_connected(c.ws)
+        })
+
+    async def note_sentence(self, session_id: str, langs: list[str]) -> None:
+        """문장 1건이 이 언어들로 번역된다고 알린다 (separator 가 문장마다 1회).
+
+        번역되지 않는 언어의 열린 순단은 그 문장을 놓친 것이다 — 그 언어로는
+        브로드캐스트 자체가 없어 ``broadcast_to_session`` 에서는 셀 수 없다.
+        """
+        async with self._lock:
+            if session_id not in self._sessions:
+                stale = True
+            else:
+                stale = False
+                heard = {l.lower() for l in langs}
+                for blip in self._open_blips.get(session_id, ()):
+                    if blip.lang not in heard:
+                        blip.lost += 1
+                if not langs:
+                    metrics.record_undelivered(session_id)
+        if stale:
+            print('hub: drop stale sentence', session_id)
             return
-        target = self._channels.setdefault((session_id, new_lang), set())
-        for ws in peers:
-            target.add(ws)
-            conn = self._conns.get(ws)
-            if conn is not None:
-                conn.target_lang = new_lang
+        if not langs:
+            print('hub: no connected listener', session_id, '-')
+
+    def _refresh_channel_gauge_locked(self, session_id: str, lang_code: str) -> None:
+        """채널 게이지를 다시 센다. 빈 채널은 0 (삭제 아님). (_lock 보유 전제)"""
+        metrics.set_channel_listeners(
+            session_id, lang_code,
+            self._channel_count_locked(session_id, lang_code.lower()))
 
     def _alert(self, text: str) -> None:
         """Hand one alert line to the sink. A broken sink must never break the hub."""
@@ -297,17 +343,17 @@ class WebSocketHub:
                 print('hub: attach ignored, already attached', existing.client_id)
                 return existing.client_id
 
-            # 화이트리스트: 세션에 등록된 언어가 곧 이 소켓이 들어갈 채널이다.
-            # target_lang 은 P2 에서 '같은 세션의 다른 언어 채널' 을 고를 때
-            # 쓸 훅이고, 세션을 만드는 근거가 되지는 않는다.
-            lang = self._sessions.get(session_id)
-            if lang is not None:
-                if target_lang and _norm_lang(target_lang) != lang:
-                    # P2 전까지 세션의 언어는 하나뿐이라 요청 언어를 들어줄 수
-                    # 없다. 조용히 무시하면 '내 언어로 듣는 중' 오해가 남는다.
-                    print('hub: requested lang ignored',
-                          _norm_lang(target_lang), '->', lang)
-                conn = _Conn(ws, session_id, lang, cid)
+            # 화이트리스트: 라이브 세션에만 등재한다. 채널은 소켓이 요청한
+            # 언어(정규화)가 정한다 — 세션 시작 요청의 targetLang 이 아니다.
+            if session_id in self._sessions:
+                code, fell_back = resolve_listener_lang(target_lang)
+                if fell_back:
+                    # Silent fallback would leave "listening in my language"
+                    # misbelief, so say it once.
+                    print(f'hub: listener lang fallback requested={target_lang!r}'
+                          f' -> en-US session={session_id} client={cid}')
+                lang = code.lower()
+                conn = _Conn(ws, session_id, lang, cid, lang_code=code)
                 self._conns[ws] = conn
                 self._channels.setdefault((session_id, lang), set()).add(ws)
                 # The same device's listed socket is not retired here: it is
@@ -319,6 +365,7 @@ class WebSocketHub:
                 metrics.set_listeners(len(self._conns))
                 listeners = self._session_listener_count_locked(session_id)
                 metrics.set_session_listeners(session_id, listeners)
+                self._refresh_channel_gauge_locked(session_id, code)
 
                 # §4-7: 이 재접속이 세션의 열린 blip 을 닫는다. 같은 락 안에서
                 # 판정해야 attach 경쟁과 직렬화된다. While a probe is
@@ -451,6 +498,8 @@ class WebSocketHub:
             # resurrect the series that detach just removed.
             if conn.session_id in self._sessions:
                 metrics.set_session_listeners(conn.session_id, remaining)
+                self._refresh_channel_gauge_locked(
+                    conn.session_id, conn.lang_code)
         # After the owner check above, so a duplicate notice alerts once.
         if not probing:
             self._alert(format_drop(
@@ -527,16 +576,21 @@ class WebSocketHub:
                       'live=', sorted(self._sessions))
                 return
 
-            lang = self._channel_lang_locked(session_id, target_lang)
+            code = resolve_listener_lang(target_lang)[0]
+            lang = code.lower()
+            # 받을 소켓이 있든 없든 센다: 같은 언어의 다른 청취자가 받았어도
+            # 끊긴 청취자에게는 놓친 문장이다.
+            self._count_lost_locked(session_id, lang)
+            # 정확 일치만. "채널이 1개면 그리로" 폴백은 sw 번역이 en 채널로
+            # 새는 길이라 없앴다.
             targets = [
                 self._conns[ws]
                 for ws in self._channels.get((session_id, lang), ())
                 if ws in self._conns and self._is_connected(ws)
             ]
             if not targets:
-                # 아무도 못 받은 문장은 이 세션의 열린 순단들이 놓친 문장이다.
-                self._count_lost_locked(session_id)
                 metrics.record_undelivered(session_id)
+                metrics.record_channel_undelivered(session_id, code)
 
         if not targets:
             print('hub: no connected listener', session_id, lang)
@@ -547,26 +601,6 @@ class WebSocketHub:
         # 든다 — 여기서 GC 된 태스크는 그 청취자의 자막 1건 유실이다.
         for conn in targets:
             self._spawn(self._send_text(conn, text))
-
-    def _channel_lang_locked(
-        self, session_id: str, target_lang: str | None
-    ) -> str:
-        """이 브로드캐스트가 실릴 언어 채널을 고른다. (_lock 보유 전제)
-
-        P1 은 세션당 채널이 1개다. upstream 이 넘긴 ``target_lang`` 이 그 채널
-        이름과 어긋나면(설정 표기 차이 등) 자막이 통째로 사라지므로, 채널이
-        하나뿐일 때는 그 하나로 보낸다. 채널이 2개 이상인 P2 부터는 이 폴백이
-        스스로 꺼지고 정확 일치만 남는다.
-        """
-        lang = _norm_lang(target_lang)
-        if (session_id, lang) in self._channels:
-            return lang
-        channels = [l for (s, l) in self._channels if s == session_id]
-        if len(channels) == 1:
-            if lang != channels[0]:
-                print('hub: lang fallback', lang, '->', channels[0])
-            return channels[0]
-        return lang
 
     async def send_to_socket(self, ws: WebSocket, text: str) -> None:
         """소켓 하나에만 보낸다 (/ws 접속 인사).
@@ -592,7 +626,7 @@ class WebSocketHub:
             print('hub: broadcast:', text)
 
         except Exception as e:
-            metrics.record_send_failed()
+            metrics.record_send_failed(conn.lang_code)
             print('hub: send failed:', conn.client_id, e)
             # 연결이 끊어진 경우에만 명부에서 내린다 — 일시적 실패로 살아 있는
             # 청취자를 쫓아내면 안 된다.
@@ -638,7 +672,7 @@ class WebSocketHub:
             )
         )
         self._open_blips.setdefault(conn.session_id, deque()).append(
-            _OpenBlip(task, conn.client_id)
+            _OpenBlip(task, conn.client_id, conn.target_lang)
         )
 
     def _start_replace_probe_locked(
@@ -740,6 +774,8 @@ class WebSocketHub:
         metrics.set_listeners(len(self._conns))
         listeners = self._session_listener_count_locked(new.session_id)
         metrics.set_session_listeners(new.session_id, listeners)
+        for old in retired:
+            self._refresh_channel_gauge_locked(old.session_id, old.lang_code)
         reopened = self._match_open_blip_locked(new.session_id, new.client_id)
         return retired, reopened, listeners, True
 
@@ -774,14 +810,16 @@ class WebSocketHub:
         queue = self._open_blips.pop(session_id, None)
         return list(queue) if queue else []
 
-    def _count_lost_locked(self, session_id: str) -> None:
-        """이 세션의 열린 순단들에 '놓친 문장 1건' 을 적는다. (_lock 보유 전제)
+    def _count_lost_locked(self, session_id: str, lang_key: str) -> None:
+        """이 언어로 나간 문장을 그 언어의 열린 순단들에 적는다. (_lock 보유 전제)
 
         D3 으로 백로그가 사라져 순단 중 자막은 되돌려지지 않는다. 유실을 세지
-        않으면 순단 행이 '얼마나 손해였나' 를 못 말한다.
+        않으면 순단 행이 '얼마나 손해였나' 를 못 말한다. 다른 언어로 나간
+        문장은 이 청취자가 어차피 받지 않을 문장이라 세지 않는다.
         """
         for blip in self._open_blips.get(session_id, ()):
-            blip.lost += 1
+            if blip.lang == lang_key:
+                blip.lost += 1
 
     async def _abandon_blip(self, blip: _OpenBlip) -> None:
         # insert 완료를 기다린다 — 세션 종료가 insert 보다 먼저 올 수 있다.

@@ -37,6 +37,28 @@ _undelivered = Counter(
     'Translations for a live session that found no connected listener',
     ['sessionId'],
 )
+# Per-language channel series. They live under NEW names on purpose: adding a
+# `lang` label to the two series above would make the monitor sidecar's
+# per-session reading collapse (it keeps one value per session) and zero out
+# the unlabelled send-failed counter it reads. Existing names/labels stay as is.
+_channel_listeners = Gauge(
+    'neemba_hub_channel_listeners',
+    'Listener websockets attached to one language channel of a live session',
+    ['sessionId', 'lang'],
+)
+_channel_undelivered = Counter(
+    'neemba_hub_channel_undelivered_total',
+    'Translations into one language that found no listener of that language',
+    ['sessionId', 'lang'],
+)
+_channel_send_failed = Counter(
+    'neemba_hub_channel_send_failed_total',
+    'WebSocket send failures by listener language',
+    ['lang'],
+)
+# session_id -> lang labels whose children exist, so detach can remove them
+# without scanning the registry.
+_channel_langs: dict[str, set[str]] = {}
 _last_broadcast = Gauge(
     'neemba_hub_last_broadcast_timestamp_seconds',
     'Wall-clock time of the last translation delivered to the client',
@@ -136,6 +158,19 @@ def record_undelivered(session_id: str) -> None:
     _undelivered.labels(session_id).inc()
 
 
+def set_channel_listeners(session_id: str, lang: str, count: int) -> None:
+    _channel_listeners.labels(session_id, lang).set(count)
+    # Seed the undelivered child at 0 next to the gauge so the first miss is
+    # an increase from a known baseline, not the series' first appearance.
+    _channel_undelivered.labels(session_id, lang)
+    _channel_langs.setdefault(session_id, set()).add(lang)
+
+
+def record_channel_undelivered(session_id: str, lang: str) -> None:
+    _channel_undelivered.labels(session_id, lang).inc()
+    _channel_langs.setdefault(session_id, set()).add(lang)
+
+
 def remove_session_series(session_id: str) -> None:
     # prometheus_client's remove() raises KeyError for an unknown label set,
     # and detach can run for a session whose series were never created.
@@ -144,6 +179,12 @@ def remove_session_series(session_id: str) -> None:
             metric.remove(session_id)
         except KeyError:
             pass
+    for lang in _channel_langs.pop(session_id, ()):
+        for metric in (_channel_listeners, _channel_undelivered):
+            try:
+                metric.remove(session_id, lang)
+            except KeyError:
+                pass
 
 
 def record_broadcast(timestamp: float) -> None:
@@ -151,8 +192,11 @@ def record_broadcast(timestamp: float) -> None:
     _snapshot['last_broadcast_ts'] = timestamp
 
 
-def record_send_failed() -> None:
+def record_send_failed(lang: str | None = None) -> None:
+    # The unlabelled counter is what the monitor rule reads: always bump it.
     _send_failed.inc()
+    if lang is not None:
+        _channel_send_failed.labels(lang).inc()
 
 
 def set_nats_connected(connected: bool) -> None:

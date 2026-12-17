@@ -272,4 +272,7 @@ def test_constructor_no_longer_takes_a_flush_timeout():
 
     # Assert
     assert 'flush_timeout_seconds' not in parameters
-    assert list(parameters) == ['self', 'translator', 'pusher', 'context_sentences']
+    # listener-target-lang D-6 / §4-4: optional hub injection, None = old path
+    assert list(parameters) == [
+        'self', 'translator', 'pusher', 'context_sentences', 'listeners']
+    assert parameters['listeners'].default is None
