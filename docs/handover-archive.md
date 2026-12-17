@@ -958,3 +958,203 @@ TTS 로 합성한 한국어 8.3초("남유다 왕국의 히스기야 왕은 여�
 **안 한 것**: D:187 엄밀 판정·🟢/probe 실기기·Discord 실제 도착(→ 12/6) · 기기 `6cd27a3c` 의 앱 버전·소유자 확인(추정: 구버전 앱 — id 형식 근거) · 끊김 원인(1006, 판정 불가) · D:188 · `ws_blips` 9/20 대조
 
 **검증**: 코드 변경 없음
+
+<!-- 2026-12-09 이동 (/done) -->
+## 7. 최신 스트림 — 2026-12-04~06: 큐 17번 문장 경계 node 확정 구현 · 12/6 주일예배 감시와 prod 음성 A/B (resolved)
+
+**요청**: 큐 17번 "interim 구두점 측정부터" → 구조 결정 → `/prd` → sap 파이프라인 → dev 재송출 → 결함 2건 수정 → 12/6 `/watch-service` → "오늘 확인할 게 뭐지" → 실기기로 확인 → "지금 배포에 들어오는 음성을 dev 로 연결해서 확인 가능한지" → prod RTMP 중계 A/B → D:245 비용 측정 → 루프 종료 → `/done`
+
+**결정**: §3 14~16. 그 밖 — 12/6 회수 누락분(예배 끝까지 로그·`ws_blips`)은 다음 배포 전 SSH 1회로(사용자) · prod RTMP 중계 A/B 진행(사용자 승인) · SG 22 임시 개방·회수 1회
+
+**변경**
+- 메인 `docs/handover-1123`: `9a71a3f`(12/4 핸드오프 + PRD) — origin/develop 대비 ahead 1, 미push. 이 문서 갱신은 미커밋
+- worktree 브랜치 `pipeline/sentence-boundary-latch`: `44612e0` feat(파이프라인 구현, 17파일, `sentenceLatch.ts` 신설) · `6466b3c` fix(final 마지막 문장 손실 — `createSentenceSession` 의 같은 키·텍스트 버림에서 final 제외 + 회귀 테스트 / `compose.py` `worker_concurrency=1` + `test_compose_consumer.py`) — 미push
+- 로컬 미추적: `docs/observation-2026-12-05.md`
+
+**지뢰**: §5 "2026-12-06 추가" 4줄
+
+**실측**
+- 검증(12/5, worktree `6466b3c`): pytest 463 passed · 5 skipped · npm test 197 passed · tsc exit 0
+- dev 유튜브 재송출(12/5, `sT-V0s_nKVk` 55~65분) — 현행 / `44612e0` / `6466b3c`: 단위 184/86/107 · 3글자 이하 20/2/3 · 1글자·구두점만 2·0/0·0/0·0 · final 마지막 문장 손실 —/4건(35중)/0건(39중) · 발행→DB 중앙값 0.8/3.9/1.1초 · 말한 뒤 저장 중앙값 1.1/3.9/2.1초
+- **12/6 prod 음성 A/B**(10:42:21~11:15:06 KST, 성가대 약 4분 포함, 양쪽 `app.translations`): 건수 prod 405 → dev **291** · 원문 3글자 이하 22→**4** · 1글자 이하 1→0 · 영어 1단어 이하 26→3 · 원문 길이 중앙값 14→21자 · 150자 초과 0/0 · 저장 시각 차(dev−prod, 267건 중 241건 짝) p10 −3.56 · **중앙값 +0.19초** · p90 +2.2초(중계 ffmpeg 지연 포함). 예: prod `교인들이`/`먹을 것을…하는데`/`이 자리가…때문입니다` 3건 → dev 1건
+- **D:245 비용**(dev node 로그, final 155개): interim 으로 확정해 보낸 문장 136개 중 **131개(96%) final 과 동일**, 다름 5건(`아멘!`×2 찬양·`그런데요.`→`근데`·`연합이.`·`몸에.`), 글자 기준 약 0.3%. 의미가 틀어진 건 `연합이.` 1건 정도. 짧은 문장은 final 어딘가에 포함되면 같다고 세는 한계(3글자 이하 4개뿐)
+- 12/6 prod 예배(세션 `e3722af2`): 서버 신호 전부 +0(`send_failed`·`ffmpeg_stale_total` 1693 고정·5xx·`stt_paused` 0). 순단 3회 — 10:46:44 1006(`df62ddaa`, 수명 19분 31초, 47초 공백, 유실 7) · 10:57:56 1006(`52ccecce`, 10분 25초, 41초, 14) · 11:22:53 1006(`a9f45a41`, 24분 16초, 88초, 5) → 11:24:21 `9c3ad171` 접속 0.9초 뒤 1005 → 70ms 뒤 `2075634e` 접속. nginx 기준 끊긴 소켓 전부 `59.1.166.1`·`Dart/3.8`·URL 에 `clientId=` 없음 → 구버전 앱 청취자 1명(사용자 기기 아님)이 재접속마다 새 id. 현행 구조의 `hub: broadcast: .`(구두점만) 송출 3건 이상(10:55·11:19·11:26 tick)
+
+**안 한 것**: `ws_blips` 대조·예배 끝까지 로그(→ 다음 배포 전) · `stt_paused` 복구 확인(루프를 세션 종료 전 중단) · D:187 · 🟢 복귀 실기기 · kss 의존성 커밋·PR·배포 · 런북 `SKILL.md` 의 ws_blips 쿼리 문구 수정(범위 밖이라 말만 함)
+
+**검증**: 이 스트림의 코드 변경은 worktree 커밋 2개(위 검증 결과). 이 문서는 코드 변경 없음
+
+<!-- 2026-12-13 이동 (/done) -->
+## 7. 최신 스트림 — 2026-12-07~09: 큐 17번 kss 제거 → develop·dev 실물 확인 → release #128 prod 배포 · 12/8 예배 로그 (resolved)
+
+**요청**: `/next` → "너가 커밋해 kss 없애는 거 가자" → "PR 전에 테스트 해봐야 하지 않아?"(이미지 빌드 확인) → PR → "병합 ㄱㄱ" → "오늘도 예배 있었어 로그 한번 봐줘 임시로 열어서" → 다음 작업(완료 조건 ②: D:253·255·256 → 릴리스 PR) → 시뮬레이터로 앱 → "지금 배포하자" → 내부 확인·정리 → `/done`
+
+**결정**: §3 17·18. 그 밖 — `mvp` ios 변경 6개는 되돌리지 않고 `mvp` 세션에 맡김(사용자 "b") · D:256 은 스크린샷으로 판정(사용자 "1번으로 괜찮은 거 같애")
+
+**변경**
+- worktree `pipeline/sentence-boundary-latch`: `88b4f66` chore: python 의존성 kss 제거 → PR #127(develop 병합 `a81f101`, 2026-12-07 13:50Z)
+- 릴리스: PR #128 develop→main 병합 `ad3a526` → `CI/CD Deploy` 성공(2분 49초, 2026-12-09 00:32Z)
+- 메인 `docs/handover-1123`: 이 문서 갱신 미커밋. `1174008`(12/6 핸드오프) 미push — `9a71a3f` 는 PR #127 로 develop 에 들어갔다
+- 로컬(gitignore): `.pipeline/sentence-boundary-latch/CHECKLIST.md` D:253·D:255·D:256 [x]
+
+**지뢰**: §5 "2026-12-09 추가"
+
+**실측**
+- 검증(12/7, worktree `88b4f66`): `uv lock --check` 0 · pytest 463 passed·5 skipped(exit 0) · npm test 197 · tsc 0 · prod 타깃 이미지 빌드 → 컨테이너 `import main` OK · kss/numpy/scipy/pecab 미설치. CI #127·#128 node-test·python-test pass
+- 12/8(화) 15:08~16:00 KST 예배(세션 `ff1b11c6`, prod 구코드): 원문 조각 1,688 → 송출 515줄(DB 514) · `no connected listener` 0 · `ws_blips` 0행 · 청취자 `f00038fb` 1명 무단절 · 정상 종료 시퀀스 · 구두점만 송출 16줄. 06:43 KST 세션 `e433d991` 은 발행자 없음 → 29분 뒤 정리(정상)
+- D:253 PASS — 12/5 `node-probe.log` final 41개 전부 직후 interim 이 새로 시작(앞 final 첫 6글자로 시작 0건)
+- D:255 PASS(dev, 세션 `26ccc7cc`) — ffmpeg `kill -9` 08:00:42.8Z("…감사가 없으니까" 직후, 원문은 이어짐) → `on_publish_done` 43.6 → `published :` 45.9 → DB 47.09 → 앱 화면 표시 → 세션 종료 08:02:43.7(유예 120초)
+- D:256 PASS(사람 판정) — 송출 53단위 · 3글자 이하 0 · 구두점만 0 · 전부 끝 문장부호. 표본은 설교 4분 30초(찬양·기도 없음)
+- prod 배포 후(09:35 KST, SSH): 13개 컨테이너 재기동·healthy · python `kss=absent` · `/app/src/separator/kss_separator.py` 에 `_is_sentence_closed` 0 · `compose.py:16` `worker_concurrency=1` · node `dist/usecases/sentenceLatch.js` 존재 · python `Application startup complete`·`NATS connected` · 에러 0줄 · `/health`·`/api/ping` 200
+- SG 22 임시 룰 2회(`sgr-0eb4b6686eed397a6` 12/8 · `sgr-03bf6bbfad42c6393` 12/9) 전부 rule id 로 회수, 회수 후 22번 룰 0건
+
+**안 한 것**: 새 코드 실예배 확인(→ 12/9 수요 예배) · D:187·D:188 · `lost_count` 정의 변경 여부 · `mvp` ios 배포 타깃 수정(`mvp` 몫) · `services/python/Dockerfile:11` 의 apt `mecab` 제거(kss 가 빠져 불필요 추정, 범위 밖이라 말만 함)
+
+**검증**: 코드 변경은 `88b4f66` 1건(위 검증). 이 문서는 코드 변경 없음
+
+<!-- 2026-12-14 이동 (/done) -->
+## 7. 최신 스트림 — 2026-12-12~13: 12/9 예배 prod 미접속 확인 · 12/13 주일 큐 17번 첫 실사용 감시 · 빈 송출 원인 확정 → PR #129 develop 병합 (resolved)
+
+**요청**: `/next` → "수요일 예배 있었는데 watch service 못 돌림 지금이라도 확인" → "12/6 로그 없는지" → (12/13) `/watch-service` → "오늘 체크할 부분" → "긴 송출 원인이 문장 사이 감지 못해서지?" → "너무 stt 에 의존적" → "빈 송출 원인 develop 코드에서·자막으로 어떻게 나갔는지" → "kss 아직 남아있어?" → 루프 종료·결과 정리 → "해결 방안" → 빈 번역 서버 A안 → TDD(사용자가 수정 3줄 작성) → DeepL 재현 → 커밋·PR → 병합 → worktree 삭제 → `/done`
+
+**결정**: §3 19. 그 밖 — 12/12 확인분은 주일 결과와 함께 기록(사용자) · 완료 조건 2(dev 실물 주입)는 DeepL 직접 재현으로 대체(사용자 "A가 근본 원인 확인") · STT 마침표 의존 구조 변경은 빈도 측정 뒤로(사용자 안 미수령)
+
+**변경**
+- `c9bf6ee` fix: 빈 번역은 청취자에게 보내지 않고 DB 기록은 남긴다 — `services/python/src/ws/websocket.py:517-519`(사용자 작성) + `tests/test_empty_translation_skip.py` 신규 6개 → PR #129 develop 병합 `b1306ba`(2026-12-13 08:31:36Z, merge commit). **prod 미배포**
+- worktree `neemba-fix-empty-translation` 삭제(clean·미push 0 확인 후). 브랜치 `fix/empty-translation-skip` 은 로컬·원격 남음(병합됨)
+- 메인 `docs/handover-1123`: 이 문서 갱신 미커밋 · `1174008`(12/6 핸드오프)·`1045f37`(sap 런처 프로토콜, 이 세션 아님) 미push — ahead 2
+- 로컬 로그: `~/neemba-logs/2026-12-12-service/`(node·python·monitor·nginx, 12/9 00:32Z 배포~12/12) · `~/neemba-logs/2026-12-13-service/`(node·python·monitor·rtmp + `db.tsv` = 12/12 이후 sessions·ws_blips·translations)
+
+**지뢰**: §5 "2026-12-13 추가"
+
+**실측**
+- **12/9(수) 저녁 예배 prod 접속 0건** — 배포 이후 node 6줄(기동만)·python 기동+스캐너 403 2건·rtmp 0줄 · `app.sessions` 최신 12/8 `ff1b11c6` · `app.translations` 12/9 이후 0행 · nginx `sessions/start`·`Dart/` 0건. 사용자: 예배는 있었고 청취자가 안 들은 듯
+- 12/6 주일 세션 `e3722af2`(10:27~11:44 KST) 로그는 `~/neemba-logs/2026-12-08-service/` 에 전 구간 있다(구코드)
+- 12/12(토) 세션 5개(기기 `e8b06a63`, 송출 0, `ffmpeg stalled`, 30분짜리는 `ℹ️ 방송 없음` 뒤 정리) — 앱 테스트 추정
+- **12/13 주일 세션 `53b51712`**(01:32:32Z 시작, 감시 10:34~11:22 KST, 5분 tick 10회): 청취자 `f00038fb` 1명 무단절 · `no connected listener` 0 · monitor 알림 0 · 에러·5xx 0 · `ffmpeg_stale`·`send_failed` +0 · 송출 473줄(11:22 기준) · DB 485행(원문 중앙값 26자·p90 65·최대 244·100자 초과 10·150자 초과 2)
+- 큐 17번: ① 구두점만 0건 PASS ③ 3글자 이하 3건 — 빈 송출 1(02:00:43Z) + `Who`(02:16:43Z) + `So.`(02:17:37Z, 원문 `그래서.`) PASS ② 보류(세션 미종료)
+- **빈 송출 원인 확정** — STT 가 `땅과.`/`자유롭게.`/`살라고 했다고 합니다.` 로 쪼갬 → 같은 원문·context 8문장으로 DeepL 직접 호출 3/3 `''` · 직전 조각 뺀 context `'to live on it.'` · context 없음 `'I heard they told him to buy it.'`(오역). 허브는 `None` 만 걸렀다(`websocket.py:511-516`, develop). 앱은 `ws_client.dart:287`→`rtmp_translation_tab.dart:345`→`subtitle_list_view.dart:154` 로 `‣ ` 빈 줄 추가(코드 확인, `mvp` 로컬 develop `ac186ce` — 청취자 기기 빌드는 미확인), TTS 는 `tts_service.dart:79-80` 에서 생략
+- **STT 마침표 의존 2건** — ① 봉독(빌 1:27~30): STT final 에 `생활하라이는`·`함이라 이것이` 마침표 없음 → 01:43:52 이후 01:44:17 final 까지 약 25초 무송출, 약 150자 1줄 ② `우리는 복음의.` / `합당하게 생활해야 합니다.` 쪼개짐
+- STT 오인식 후보(정본 미반영): `멸망의 빙거요`→`빈 거예요` · `구원의 빙거니`→`빈곤이` · `톨스토이`→`돌스토이`(번역 `Dostoevsky` — 인물이 바뀜)
+- 검증(`c9bf6ee`): 신규 테스트 수정 전 6 failed → 후 6 passed · `uv run --extra dev pytest -q` 469 passed·5 skipped(exit 0) · CI #129 node-test·python-test pass · ruff: 테스트 파일 통과, `websocket.py` 기존 13건 그대로
+- SG 22 임시 룰 2회(`sgr-0d55eb5a56809faad` 12/12 · `sgr-0e7bd8c93140a3053` 12/13) rule id 로 회수, 회수 후 22번 룰 0건
+
+**안 한 것**: 큐 17번 ② · STT 마침표 의존 빈도 측정 · 오인식 3건 정본 반영 · 완료 조건 2(dev 실물 주입) · `mvp` 앱 빈 값 방어(`mvp` 몫, 말만 함) · `kss_separator.py` 이름 변경(범위 밖, 말만 함) · node 테스트(python 만 변경)
+
+**검증**: 코드 변경은 `c9bf6ee` 1건(위 검증). 이 문서는 코드 변경 없음
+
+<!-- 2026-12-15 이동 (/done) -->
+## 7. 최신 스트림 — 2026-12-14: 큐 17번 ② 판정 (세션 종료 시 마지막 문장 유실 없음) (resolved)
+
+**요청**: `/next` → "다음 작업으로 적혀있는게 뭔대?" → "2번부터" (큐 17번 ② 판정) → SG 열기는 세션이 실행(b) → 권한 프롬프트 대기로 2회 중단 → SG 회수 → "다시 진행" → `/done`
+
+**결정**: 없음(승인이 필요한 결정 없음)
+
+**변경**
+- 코드 변경 없음. 커밋 없음(이 세션). 메인 `docs/handover-1123` 은 여전히 ahead 2·**behind 4**(origin/develop 기준, 2026-12-14 실측) — 이 문서 갱신분 미커밋
+- 로컬 로그 추가: `~/neemba-logs/2026-12-13-service/node-tail.log`(1226줄) · `python-tail.log`(204줄), 범위 2026-12-13 02:20Z~06:00Z(`docker logs -t --since … --until …`)
+
+**지뢰**: §5 "2026-12-14 추가"
+
+**실측**
+- 세션 `53b51712` 끝부분(UTC): 마지막 `published : 식당에 가셔서 점심 식사 맛있게 드시고` 02:40:45.797(node) → 마지막 `hub: broadcast: Please go to the dining hall and enjoy a delicious lunch,` 02:40:46.808(python) → 첫 `ffmpeg process not updated for 10s` 02:40:55.274 → 청취자 `f00038fb` 1006 순단 02:41:27.583 → `publisher gone — auto-stopping` 02:42:44.331 → `sessionId: 53b51712-… stopped` 02:42:44.338
+- 마지막 `published :` 이후 `published :` 0건 → **종료로 사라진 문장 없음. 큐 17번 ② PASS**
+- publish_done 시각은 로그에 없어 **추정** — auto-stop 02:42:44.33 − 120초 = 약 02:40:44.3. ffmpeg 마지막 갱신(약 02:40:45)과 1초 안으로 맞음(실측)
+- 마지막 문장이 `드시고,` 로 미종결 송출된 것은 오디오가 그 문장 중간에 끊긴 탓으로 본다(추정)
+- SG 22 임시 룰 2회: `sgr-03398a434e033c864`(권한 대기 중단 후 회수) · `sgr-0f2454b869d06eccc`(로그 회수 직후 회수). 회수 후 22번 인바운드 룰 0건
+
+**안 한 것**: rtmp 컨테이너 로그 회수(publish_done 직접 시각) · PR #129 prod 배포(사용자 결정) · 그 밖 진입점 항목 전부
+
+**검증**: 코드 변경 없음
+
+<!-- 2026-12-15 이동 (/done) -->
+## 7. 최신 스트림 — 2026-12-15: STT 마침표 의존 측정 (12/13 세션) · 기도문 대응 보류 (resolved)
+
+**요청**: `/next` → 사용자 질문 "새 구조에서 STT 마침표만 기준으로 자르지 않는지 확인" → "일단 스크립트 돌려서 확인해줘" → 150자 초과 4건 원문 → 기도문 대응 → "일단 놔두고 추후 더 확인" → `/done`
+
+**결정**: 승인 필요 결정 없음. 사용자 판단 2건 — ① 고정 글자 수로 자르는 우회안 기각("말도 안 된다") ② 기도문 어미 대응은 보류
+
+**변경**
+- 코드 변경 없음. 커밋 없음(이 세션). 메인 `docs/handover-1123` ahead 2·**behind 6**(origin/develop, 2026-12-15 실측) — 이 문서 갱신분 미커밋
+- 측정 스크립트는 REPL 안에서만 돌렸고 파일로 남기지 않았다. 재현 로직: `node.log`(01:32Z~02:25Z) + `node-tail.log`(02:25Z 이후)의 `published :` 줄을 뽑아, `isFinal: true` 줄 뒤 200ms 안이면 final 경로, 끝 글자 `[.?!]` 여부로 분류. ANSI 색 코드를 먼저 지울 것
+
+**실측** (세션 `53b51712`, 01:32:50~02:40:45Z, 송출 593건 · `node.log` 만 쓰면 02:25Z 에서 끊겨 485건 = DB 덤프 행 수와 같다)
+- 자르는 경로는 넷이다 — interim 마침표 · final · 2초 침묵 flush · 세그먼트 교체(`services/node/src/usecases/InterimChunkOrchestratotr.ts:60-77`, origin/develop, 코드 확인). `sentenceLatch.ts` 에 길이 상한 없음(코드 확인)
+- 끝이 `.?!` 589건(99.3%) · 마침표 없음 4건(전부 침묵 flush — `날씨가 아주`·`근데 이게 여러분 살다 보니까 쉬워요`·`누가`·세션 끝 `…맛있게 드시고`) · final 직후 353건(마침표 없는 꼬리 0건)
+- 길이: 중앙값 26자 · p90 68 · p99 146 · 100자 초과 18건(3.0%) · 150자 초과 4건(0.7%)
+- 150자 초과 4건: 01:36:22 사도신경 244자 · 02:25:17 설교 후 기도 155자(`주옵소서` 뒤 마침표 없음) · 02:32:35 봉헌/선교사 기도 155자 · 02:40:17 축도 164자. 사도신경·축도는 원문이 연결어미로 이어지는 한 문장이라 STT 누락이 아니다(추정)
+- `-옵소서`·`-옵나이다` 뒤: `.?!` 있음 36 · 없음 12(그중 3건은 바로 뒤가 `아멘`)
+
+**한계**: node 로그에 interim 결과가 없다(`isFinal: false` 0줄) — final 이 아닌 쪽 236건이 interim 마침표로 잘렸는지 마침표로 끝난 interim 의 침묵 flush 인지 못 가른다. 어느 쪽이든 끝 마침표는 STT 것이다
+
+**안 한 것**: 구코드 방식 쪼개짐(2조각+) 집계 · 기도문 어미 반례 확인 · PR #129 prod 배포(사용자 결정) · 그 밖 진입점 항목
+
+**검증**: 코드 변경 없음
+
+<!-- 2026-12-17 이동 (/done) -->
+## 7. 최신 스트림 — 2026-12-15 (2차): PR #129 prod 배포 (release #130) (resolved)
+
+**요청**: `/next` → "배포 ㄱㄱ" → 컨테이너 코드 확인 "지금 확인" → `/done`
+
+**결정**: 사용자 결정 1건 — develop→main 릴리스(PR #130) 병합·prod 배포("배포 ㄱㄱ"). 그 밖 승인 필요 결정 없음
+
+**변경**
+- 릴리스 PR #130(develop→main) 생성·merge commit 병합 → main `2e8e420`. 실린 커밋 2개: `c9bf6ee`(빈 번역 fix)·`b1306ba`(#129 merge). 서비스 변경은 `services/python/src/ws/websocket.py` +3줄뿐, node 무변경(실측 `git diff --stat origin/main...origin/develop`)
+- 메인 작업 브랜치 `docs/handover-1123` 커밋 없음 — 이 문서 갱신분 미커밋
+
+**실측**
+- PR CI `node-test`·`python-test` pass · deploy 실행 `49443874502` `test`·`build-and-deploy` success(2분 28초) · `https://neemba.app/health` → `ok` HTTP 200
+- prod 컨테이너 13개 전부 11:08:53~55 KST 재생성(`--force-recreate`, `.github/workflows/deploy.yml:149`) → 그 전 컨테이너 로그는 사라졌다. 12/13 예배분은 `~/neemba-logs/2026-12-13-service/` 에 이미 있다 — 잃은 것은 12/14 이후 비예배 시간분
+- `docker exec python grep` → `/app/src/ws/websocket.py:518: print('hub: skip send, empty sentence')` · python 로그 `Application startup complete`·`NATS connected`(02:09:24Z)
+- SG: 사전 잔여 임시 룰 0건 → `sgr-0cc16d37e41586a4a`(`58.76.98.244/32`, 22) 개방 → rule id 로 회수 `"Return": true` → 재조회 `temp operator ssh` 0건
+
+**안 한 것**: 빈 번역 건너뛰기 실동작 확인(다음 예배 — 진입점 첫 항목) · 그 밖 진입점 항목
+
+**검증**: 코드 변경 없음(이 세션)
+
+<!-- 2026-12-17 이동 (/done) -->
+## 7. 최신 스트림 — 2026-12-16~17: CER 측정 도구·Whisper 비교·AWS 비용 조회·P2 PRD (resolved)
+
+**요청**: `/next` → CER 측정 → Whisper 장단점 체감(12/16 예배 녹음·유튜브 추출) → TTS 확인 → AWS 비용 줄일 수 있나 → `mvp` 세션 P2 요청 접수 → PRD → `/done`
+
+**결정**: §3 결정 20(P2 착수·PRD 결정 4개). 그 밖 사용자 승인: `mlx-whisper` 로컬 설치(별도 venv) · brew `yt-dlp` 업그레이드 · 12/16 예배 녹음·유튜브 오디오 로컬 보관
+
+**변경** (커밋 없음 — 브랜치 `docs/handover-1123` `1045f37` 그대로, 실측 `git log`)
+- `scripts/measure_cer.py`(신규, 표준 라이브러리) · `docs/observation-2026-12-13.md`(신규) · `docs/transcript-normalization-plan.md:243` CER before 값 — 전부 미추적(로컬 전용 관례)
+- `docs/prd/listener-target-lang.md`(신규, 미추적) — 스토리 3·수용 기준 11·FR 8·결정 필요 5
+- `mvp` 세션에 P2 접수 회신 1건 보냄(SendMessage). 회신 받음: 앱은 start 응답의 `targetLang`·`joined` 를 안 읽는다 → PRD §9 결정 2 줄에 반영
+
+**실측**
+- CER(공백·구두점 제외): 12/13 고정 본문 6구간 45/688 = **6.5%**, 성경 봉독·합독 4구간 11/333 = **3.3%**, 주기도문 15.3%(판 차이 4자 빼면 12.7%) · 사도신경 5.4%. 정답 = bskorea `version=HAN` + 위키백과 개역한글판·기존 사도신경. selftest 손계산 7/7, 재실행 해시 동일
+- 12/16 구글(prod) vs Whisper(large-v3-turbo, 유튜브 오디오 사후) 21분 비교: 서로 다른 곳에서 틀린다(Whisper 우세 `소외되고`·`교회로 불러주셔서`·`에서와 야곱` / 구글 우세 `긍휼`(W `극률`)·`아브라함`·`천국`). 글자 수 5,726 vs 5,862(+2.4%, 반복 포함). **Whisper 반복 생성**: 5회+ 연속 동일 구간 32개(`찬양해` 428회·`예수님의 말씀이시다.` 87회, 19:12 설교 약 10초 소실) · 기도 구간 구두점 소실. 62분 처리 355초(M3). 결론: 실시간 조건(interim·반복·구두점)에서 탈락, 정확도 우열은 판정 보류(조건 불공정 — 사후 문맥·재압축 오디오·표본 1회)
+- TTS: RTMP 탭 = 기기 기본(`flutter_tts`, `mvp/lib/tts_service.dart:4,48-49`) · 마이크 탭 = Google Cloud TTS(`services/node/src/router/mic.ts:132`, voice 이름 없이 `languageCode` 만 — 등급 미확인)
+- AWS(2026-11 청구 세금 제외 약 $65): Compute Savings Plan `$0.0361/h` 2026-07-19~**2027-07-19** 가 EC2(`neemba` t3.medium + `hymn-stg-ec2` t4g.small)를 덮는다 → **약정 중 인스턴스 축소 절감 0**. neemba CPU 30일 시간평균 4.4%·p95 5.6%, 크레딧 576 근처 유지·초과 과금 0. 메모리 미측정(CloudWatch 에 없음). RDS $21.5 는 `hymn-stg-db`(neemba 아님). 정지된 `backup` t2.micro 8GB 볼륨 약 $0.73/월. 다음 판단 시점 2027-06(`free -m`·`docker stats` 후)
+
+**안 한 것**: P2 worktree 생성(§5 2026-12-17 — tty·분류기) · 12/16 예배 로그 회수·PR #129 확인 · Whisper 를 큐 1번 오인식 후보 수집에 쓰는 것(제안만)
+
+**검증**: `python3 scripts/measure_cer.py --selftest` exit 0(7/7). 서비스 코드 변경 없음
+
+<!-- 2026-12-17 이동 (/done) -->
+## 7. 최신 스트림 — 2026-12-17: P2 청취자별 번역 언어 sap 완주·mvp 계약 전달 (resolved)
+
+**요청**: `/next` → P2 파이프라인 진행 → 쿼리 계약 설명 → `mvp` 세션 전달 → PRD 반영 → `/done`
+
+**결정**: §3 결정 21(설계 게이트 `[결정]` 8개 — 회차 2: 예·예·예·아니오·아니오·예, 회차 3: 아니오·예). 설계 신뢰 게이트(`DESIGN.md.crashed`) y. D:268 에 사용자 덧붙임 "일단 예, 추후 세션 응답에서 `targetLang` 뺀다" → 예로 전달, 후속은 큐 진입점에 기록
+
+**변경**
+- worktree `/Users/ijinseong/Documents/translation/neemba-pipeline-listener-target-lang` 생성(사람이 `!` 로 실행) — 브랜치 `pipeline/listener-target-lang`, base origin/develop `b1306ba`
+- `1a62c2a docs: 청취자별 번역 언어(P2) PRD 추가`(세션) · `cc79d93 feat: listener-target-lang 파이프라인 구현`(sap 자동 커밋, 12파일 +1497/−78) — **push 안 함** (실측 `git log`)
+- 구현 범위(실측 `git show --stat`): python `listener_lang.py`(신규)·`websocket.py`·`kss_separator.py`·`metrics.py`·`main.py`, `infra/grafana/.../perf.json`, 테스트 6개(기존 `test_ws_blips.py`·`test_listener_exact_match.py`·`test_kss_separator.py`·`test_perf_dashboard.py` 수정 포함 — 수정 내용은 이 세션에서 diff 로 보지 않았다). node 변경 없음
+- PRD §5·§7 문구 + §9 를 결정 표로 교체 — worktree 사본 **미커밋**, 메인 미추적 사본에 같은 내용 복사(cmp 동일)
+- `mvp` 세션(`/next 핸드오프 다음 작업 섹션`)에 `/ws` `lang` 계약·운영 서버 선배포 호환 답변 2건 SendMessage
+
+**실측**
+- sap 게이트: 기준선 통과 → red 확인 → green 통과. pytest **524 passed, 5 skipped** · vitest **197 passed (23 files)** · `tsc --noEmit` 통과. 되감기 설계 3회·검증 재실행 0회
+- `lang` 해석(코드 확인 `listener_lang.py`): 없음/빈값 → `en-US`(로그 없음) · 형식 불일치·목록 밖 → `en-US` + `hub: listener lang fallback` 로그 · 대소문자 무시 정확 일치 · `en*`→`en-US`·`pt`→`pt-BR`·`no`→`nb` · 지역 제거(`sw-KE`→`sw`). 허용 32개
+- 자막 payload 형식 불변: `websocket.py`·pushClient diff 에 송신 텍스트 조립 변경 0줄, `pusher.py` 변경 없음
+- 운영 release #130(`2e8e420`)과 develop `b1306ba` 의 `websocket.py`·`main.py` 차이 0 → 현 운영은 `lang` 을 무시(`hub: requested lang ignored` 1줄)하므로 앱 선배포 무해
+- mvp 회신(mvp `fe6d465` 코드 확인): 앱 언어 값 `en-US`·`SW` 2개, `wsWithClientId` 에 `lang` 을 붙여 재연결 유지, URL·MIC 탭 동일 경로. M2 착수는 mvp 쪽 사용자 승인 후
+
+**안 한 것**: push·PR · CHECKLIST [사실] 10개(운영 DeepL `SW` 지원 포함) · 기존 테스트 수정분 diff 검토 · 12/16 예배 로그 회수·PR #129 확인
+
+**검증**: sap 검증 게이트(위). 이 세션에서 직접 돌린 테스트 없음 — 세션이 바꾼 것은 문서뿐
