@@ -36,6 +36,7 @@ UNDELIVERED = 'neemba_hub_undelivered_total'
 NO_LISTENER_SECONDS = int(os.environ.get('MONITOR_NO_LISTENER_THRESHOLD', '600'))
 
 _SESSION_ID_RE = re.compile(r'sessionId="([^"]*)"')
+_LABEL_RE = re.compile(r'(\w+)="([^"]*)"')
 
 
 def _is_active(samples: dict) -> bool:
@@ -89,6 +90,42 @@ def _session_series(samples: dict, name: str) -> dict:
         if m:
             out[m.group(1)] = value
     return out
+
+
+def _label_series(samples: dict, name: str) -> dict[str, float]:
+    """{'<sessionId>|<lang>': value} for every `name{...}` key.
+
+    Keyed by the pair because _session_series would collapse one session's
+    languages into a single value. The exposition sorts labels alphabetically,
+    so they are read by name, not position. lang is '' when there is none.
+    """
+    out = {}
+    prefix = name + '{'
+    for key, value in samples.items():
+        if not key.startswith(prefix):
+            continue
+        labels = dict(_LABEL_RE.findall(key[len(prefix):]))
+        if 'sessionId' in labels:
+            out[f'{labels["sessionId"]}|{labels.get("lang", "")}'] = value
+    return out
+
+
+def _format_detail(by: dict[str, float], unreported: float) -> str:
+    """Per session/language breakdown of one counter alert.
+
+    Whatever the detail series cannot account for is listed as unknown, so the
+    parts never silently add up to less than the headline count.
+    """
+    parts = []
+    for key in sorted(by):
+        sid, _, lang = key.partition('|')
+        lang = '전 언어' if lang == '*' else lang
+        who = ' '.join(p for p in (sid[:8] or '세션없음', lang) if p)
+        parts.append(f'{who} {by[key]:.0f}건')
+    rest = unreported - sum(by.values())
+    if rest > 0:
+        parts.append(f'세션·언어 미상 {rest:.0f}건')
+    return ', '.join(parts)
 
 
 def _broadcast_gap(samples: dict, now: float) -> float:
@@ -191,7 +228,29 @@ COUNTER_RULES = [
      '🚨 파싱 불가 메시지 {delta:.0f}건 term — 발행 쪽 포맷 확인'),
     ('ffmpeg_stale', 'neemba_ffmpeg_stale_total',
      '🚨 ffmpeg 10초 무진행 {delta:.0f}회 — RTMP 수신 정체 의심'),
+    # Partial loss: the session stays up but single sentences never arrive.
+    ('translate_failed', 'neemba_separator_translate_failed_total',
+     '🚨 DeepL 번역 실패로 문장 {delta:.0f}건 버림 (누적 {total:.0f}) [{detail}] '
+     '— DeepL 키·쿼터·네트워크 확인'),
+    ('push_failed', 'neemba_separator_push_failed_total',
+     '🚨 번역·송출 단계 실패로 문장 {delta:.0f}건 버림 (누적 {total:.0f}) [{detail}] '
+     '— python 로그 translate/push failed 확인'),
+    ('empty_translation', 'neemba_hub_empty_translation_skipped_total',
+     '🚨 빈 번역으로 문장 {delta:.0f}건 송출 건너뜀 (누적 {total:.0f}) [{detail}] '
+     '— 청취자 화면에 해당 문장 없음'),
+    # Not a loss, but kept here (not INFO) for the active gate and cooldown.
+    ('duplicate_dropped', 'neemba_separator_duplicate_dropped_total',
+     'ℹ️ STT 가 같은 문장을 다시 보냄(차단됨) {delta:.0f}건 [{detail}] '
+     '— 청취자 화면은 정상, 손실 아님'),
 ]
+
+# Rules whose alert carries a breakdown: rule name -> labelled twin metric.
+COUNTER_DETAIL = {
+    'translate_failed': 'neemba_separator_translate_failed_detail_total',
+    'push_failed': 'neemba_separator_push_failed_detail_total',
+    'empty_translation': 'neemba_hub_empty_translation_skipped_detail_total',
+    'duplicate_dropped': 'neemba_separator_duplicate_dropped_detail_total',
+}
 
 # 카운터 규칙별 예외 옵션. 기본(미등재)은 '억제 없음 + 즉시 보고'라 규칙
 # 목록 자체는 단순하게 유지된다.
@@ -218,6 +277,7 @@ COUNTER_OPTIONS = {
 
 # 규칙 이름이 바뀌면 옵션이 조용히 무력화되는 걸 막는다.
 assert set(COUNTER_OPTIONS) <= {name for name, _, _ in COUNTER_RULES}
+assert set(COUNTER_DETAIL) <= {name for name, _, _ in COUNTER_RULES}
 # info(카운터) 규칙: 장애가 아니라 운영 사실. COUNTER_RULES 와 달리 세션 활성
 # 게이트도 쿨다운도 없다 — 자동 종료는 세션이 닫힌 *뒤* 관측되므로 활성 게이트를
 # 통과할 수 없고, 방송당 많아야 1회라 쿨다운이 침묵시킬 이유가 없다.
@@ -385,11 +445,27 @@ def evaluate(state: dict, samples: dict, now: float) -> tuple[dict, list[str]]:
         value = samples.get(metric, 0.0)
         prev = rule['last_value']
         rule['last_value'] = value
+        detail_metric = COUNTER_DETAIL.get(name)
+        if detail_metric:
+            rule.setdefault('unreported_by', {})
+            last = rule.get('last_series')
+            cur = rule['last_series'] = _label_series(samples, detail_metric)
+            # Same gates as the total below. A total that went backwards is a
+            # python restart: the fresh children must not read as increases.
+            # A key unseen last tick starts at 0 (created by its first inc).
+            if (prev is not None and last is not None and value >= prev
+                    and _is_active(samples)):
+                for key, count in cur.items():
+                    added = count - last.get(key, 0.0)
+                    if added > 0:
+                        rule['unreported_by'][key] = (
+                            rule['unreported_by'].get(key, 0.0) + added)
         # 정상 종료로 판명 — 유예 중 쌓인 delta 는 보고하지 않고 버린다.
         # last_value 갱신 뒤에 둬야 재개 시점에 옛 값과의 차이로 오탐하지 않는다.
         if suppress and suppress(samples, now):
             rule['unreported'] = 0.0
             rule['pending_since'] = 0.0
+            rule['unreported_by'] = {}
             continue
         if prev is None:
             continue  # 첫 관측은 기준점만 잡는다 (재시작 후 오탐 방지)
@@ -406,7 +482,12 @@ def evaluate(state: dict, samples: dict, now: float) -> tuple[dict, list[str]]:
         if now - rule['pending_since'] < opts.get('grace', 0):
             continue
         if now - rule['last_alert'] >= COUNTER_COOLDOWN_SECONDS:
-            alerts.append(message.format(delta=rule['unreported'], total=value))
+            # Rules without {detail} ignore the extra argument.
+            alerts.append(message.format(
+                delta=rule['unreported'], total=value,
+                detail=_format_detail(rule.get('unreported_by', {}),
+                                      rule['unreported'])))
+            rule['unreported_by'] = {}
             rule['last_alert'] = now
             rule['unreported'] = 0.0
             rule['pending_since'] = 0.0
