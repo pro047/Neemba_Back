@@ -614,6 +614,7 @@ async def test_rejected_attach_with_same_client_id_does_not_replace():
 
 
 # Boundary: blip loss counted while dropped is carried by the exact-match close
+# AC-26 ② (listener-target-lang D-9): m3 received by dev-y is still dev-x's loss
 async def test_lost_count_is_carried_to_exact_match_reconnect():
     # Arrange
     hub, rec, sink = _new_hub()
@@ -631,6 +632,6 @@ async def test_lost_count_is_carried_to_exact_match_reconnect():
     await _attach(hub, ws_x2, "s1", client_id=DEV_X)
     await _drain()
     # Assert
-    assert rec.reconnects == [{"blip_id": 1, "lost_count": 2}]
-    assert "유실 2건" in sink.texts[-1]
+    assert rec.reconnects == [{"blip_id": 1, "lost_count": 3}]
+    assert "유실 3건" in sink.texts[-1]
     await _teardown(hub)
