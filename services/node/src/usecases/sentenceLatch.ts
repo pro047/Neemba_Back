@@ -5,9 +5,16 @@
 // Commas are never boundaries. "3.16" is not a boundary (no whitespace after).
 // A period at the very end of an interim is not trusted either: the recognizer
 // often takes it back once more speech arrives.
-export const INTERIM_BOUNDARY = /[.?!]+(?=\s+\S)/g;
+//
+// Prayer endings (-옵소서·-옵나이다·-옵니다) also close a sentence when another
+// word follows: the recognizer drops the period after about 1 in 4 of them,
+// which leaves a whole prayer pending until the final. Zero-width, so the
+// sentence is cut right after the ending. Vocatives (-시여) and the bare
+// -소서·-나이다 forms are left out: they show up mid-sentence in sermon quotes.
+const PRAYER_ENDING = "(?<=(?:옵소서|옵나이다|옵니다))(?=\\s+\\S)";
+export const INTERIM_BOUNDARY = new RegExp(`[.?!]+(?=\\s+\\S)|${PRAYER_ENDING}`, "g");
 // In a final, a run of [.?!] at the end of text also closes a sentence.
-export const FINAL_BOUNDARY = /[.?!]+(?=\s|$)/g;
+export const FINAL_BOUNDARY = new RegExp(`[.?!]+(?=\\s|$)|${PRAYER_ENDING}`, "g");
 
 const LETTER = /[\p{L}\p{N}]/u;
 // How much of the confirmed tail is searched for, and how far from its old
