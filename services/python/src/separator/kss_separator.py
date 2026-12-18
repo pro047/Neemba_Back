@@ -124,6 +124,11 @@ class Translator(Protocol):
                   context: str | None = None) -> TextResult | list[TextResult]: ...
 
 
+class ListenerLangs(Protocol):
+    def listening_langs(self, session_id: str) -> list[str]: ...
+    async def note_sentence(self, session_id: str, langs: list[str]) -> None: ...
+
+
 class SentenceSeparator:
     """Translates and pushes sentences. Node decides the boundaries, so one
     message is one sentence: nothing is split, joined or held back here."""
@@ -132,6 +137,7 @@ class SentenceSeparator:
                  translator: Translator,
                  pusher: Pusher,
                  context_sentences: int = CONTEXT_SENTENCES_DEFAULT,
+                 listeners: ListenerLangs | None = None,
                  ) -> None:
         self._lock = asyncio.Lock()
         self._tasks: list[asyncio.Task[None]] = []
@@ -149,6 +155,15 @@ class SentenceSeparator:
 
         self.pusher = pusher
         self.translator = translator
+        # None = legacy path (translate to the segment's own target_lang).
+        self._listeners = listeners
+        # One lane per (session, lang): a queue plus the task draining it. A
+        # stuck DeepL call for one language must not delay another language.
+        self._lanes: dict[
+            tuple[str, str],
+            tuple[asyncio.Queue[tuple[PendingSentence, str | None]],
+                  asyncio.Task[None]],
+        ] = {}
 
     async def start(self) -> None:
         async with self._lock:
@@ -166,8 +181,12 @@ class SentenceSeparator:
             if t:
                 t.cancel()
 
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        lane_tasks = [task for _, task in self._lanes.values()]
+        for t in lane_tasks:
+            t.cancel()
+        await asyncio.gather(*self._tasks, *lane_tasks, return_exceptions=True)
         self._tasks.clear()
+        self._lanes.clear()
 
     async def offer(self, event: TranslationRequestDto):
         await self.queue.put(event)
@@ -295,6 +314,9 @@ class SentenceSeparator:
                           f'(session={item.session_id} seq={item.sequence}): '
                           f'{item.source_text[:40]!r}')
                     continue
+                if self._listeners is not None:
+                    await self._fan_out(item)
+                    continue
                 # Translate to the segment's requested target language
                 # (falls back to en-US); recorded as the pair's target_lang.
                 target_language = item.target_lang or 'en-US'
@@ -334,6 +356,73 @@ class SentenceSeparator:
                     f'(session={item.session_id} seq={item.sequence}): {exc!r}')
             finally:
                 self.sentence_queue.task_done()
+
+    async def _fan_out(self, item: PendingSentence) -> None:
+        """Hand one sentence to every language somebody is listening in."""
+        listeners = self._listeners
+        assert listeners is not None
+        langs = listeners.listening_langs(item.session_id)
+        context = self._context_for(item.session_id)
+        # Remembered before translating: the context is source text, so the
+        # result is the same whether or not any lane succeeds.
+        self._remember(item.session_id, item.source_text)
+        await listeners.note_sentence(item.session_id, langs)
+        for lang in langs:
+            self._enqueue_lane(item, lang, context)
+
+    def _enqueue_lane(self, item: PendingSentence, lang: str,
+                      context: str | None) -> None:
+        key = (item.session_id, lang)
+        lane = self._lanes.get(key)
+        if lane is None:
+            q: asyncio.Queue[tuple[PendingSentence, str | None]] = asyncio.Queue()
+            lane = (q, asyncio.create_task(self._lane_worker(key, q)))
+            self._lanes[key] = lane
+        lane[0].put_nowait((item, context))
+
+    async def _lane_worker(
+        self, key: tuple[str, str],
+        q: 'asyncio.Queue[tuple[PendingSentence, str | None]]',
+    ) -> None:
+        while True:
+            # No await between the emptiness check and the deletion: a sentence
+            # enqueued after this point finds no lane and starts a new one.
+            if q.empty():
+                self._lanes.pop(key, None)
+                return
+            item, context = q.get_nowait()
+            await self._translate_and_push(item, key[1], context)
+
+    async def _translate_and_push(self, item: PendingSentence, lang: str,
+                                  context: str | None) -> None:
+        started = time.perf_counter()
+        try:
+            try:
+                # DeepL's client is synchronous; run it in a thread so a slow
+                # language blocks neither the loop nor the other lanes.
+                translated = await asyncio.to_thread(
+                    self.translator.translate, item.source_text,
+                    target_language=lang, context=context)
+            finally:
+                metrics.observe_translate_duration(
+                    time.perf_counter() - started)
+            await self.pusher.push_to_client(
+                translated,
+                item.sequence,
+                source_text=item.source_text,
+                session_id=item.session_id,
+                segment_id=item.segment_id,
+                source_lang=item.source_lang,
+                target_lang=lang,
+                confidence=item.confidence,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(
+                f'separator: translate/push failed, sentence dropped '
+                f'(session={item.session_id} seq={item.sequence} lang={lang}): '
+                f'{exc!r}')
 
     async def close_session(self, session_id: str) -> None:
         """Drop the dedup and context history of a stopped session.

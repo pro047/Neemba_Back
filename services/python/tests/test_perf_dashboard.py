@@ -94,18 +94,33 @@ def metric_names_in(expr: str) -> set[str]:
     }
 
 
-def python_metric_names() -> set[str]:
-    """Sample names prometheus_client would expose for the neemba_* collectors.
+# Exposition suffixes per metric family type (listener-target-lang D-11).
+# A labelled collector has no samples until its first labels() child exists,
+# so the sample list alone would depend on test order; the family name plus
+# these suffixes does not.
+_EXPOSITION_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "counter": ("_total", "_created"),
+    "gauge": ("",),
+    "histogram": ("_bucket", "_count", "_sum", "_created"),
+}
 
-    Reading REGISTRY.collect() gives the exact exposition names (``_total``,
-    ``_bucket``/``_count``/``_sum``) instead of guessing suffixes — a rename in
-    metrics.py breaks this test the same way it would break the dashboard.
+
+def python_metric_names() -> set[str]:
+    """Names prometheus_client would expose for the neemba_* collectors.
+
+    Built from REGISTRY.collect(): each family name with its type's exposition
+    suffixes, plus whatever samples are present — a rename in metrics.py breaks
+    this test the same way it would break the dashboard. The bare family name
+    of a counter/histogram is never added (it is not a valid selector).
     """
     names: set[str] = set()
     for metric in REGISTRY.collect():
+        if not metric.name.startswith("neemba_"):
+            continue
+        for suffix in _EXPOSITION_SUFFIXES.get(metric.type, ()):
+            names.add(metric.name + suffix)
         for sample in metric.samples:
-            if sample.name.startswith("neemba_"):
-                names.add(sample.name)
+            names.add(sample.name)
     return names
 
 
@@ -246,6 +261,56 @@ def test_python_metric_names_come_from_registry_with_exposition_suffixes():
     # Bare histogram/counter names are NOT valid PromQL selectors and must not be allowed.
     assert "neemba_event_loop_lag_seconds" not in names
     assert "neemba_hub_send_failed" not in names
+
+
+# AC-24: labelled channel collectors are allowed even before any child exists
+def test_python_metric_names_include_childless_labelled_channel_metrics():
+    # Act
+    names = python_metric_names()
+
+    # Assert
+    assert {
+        "neemba_hub_channel_listeners",
+        "neemba_hub_channel_undelivered_total",
+        "neemba_hub_channel_send_failed_total",
+    } <= names
+    assert "neemba_hub_channel_undelivered" not in names
+    assert "neemba_hub_channel_send_failed" not in names
+
+
+# --- AC-24 ---------------------------------------------------------------------
+
+_CHANNEL_METRICS = (
+    "neemba_hub_channel_listeners",
+    "neemba_hub_channel_undelivered_total",
+    "neemba_hub_channel_send_failed_total",
+)
+
+
+# AC-24: one panel shows the three channel metrics split by language
+def test_ac24_one_panel_shows_channel_metrics_summed_by_lang():
+    # Arrange
+    dashboard = load_dashboard()
+
+    # Act
+    matching = [
+        p for p in iter_panels(dashboard)
+        if all(
+            any(m in t["expr"] for t in p.get("targets", []))
+            for m in _CHANNEL_METRICS
+        )
+    ]
+
+    # Assert
+    assert len(matching) == 1, f"expected one language panel, got {[p.get('id') for p in matching]}"
+    panel = matching[0]
+    for metric in _CHANNEL_METRICS:
+        targets = [t for t in panel["targets"] if metric in t["expr"]]
+        assert targets, metric
+        for t in targets:
+            assert t["expr"].startswith("sum by (lang) ("), t["expr"]
+            assert "{{lang}}" in t.get("legendFormat", ""), t
+    assert panel.get("datasource") == EXPECTED_DATASOURCE
 
 
 # --- T7 ------------------------------------------------------------------------

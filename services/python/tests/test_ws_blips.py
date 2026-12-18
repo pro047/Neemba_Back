@@ -479,11 +479,13 @@ async def test_reconnect_closes_blip_with_lost_count():
     await _teardown(hub)
 
 
-async def test_listener_still_attached_does_not_count_as_lost():
-    """청취자가 남아 자막을 받고 있으면 다른 소켓의 순단에 유실을 적으면 안 된다.
+# AC-26 ① (listener-target-lang D-9, round 3 D:358 "아니오")
+async def test_sentence_received_by_other_listener_still_counts_as_lost_for_dropped_one():
+    """다른 청취자가 받은 문장도 끊긴 청취자에게는 유실로 센다.
 
-    P1 에서 새로 생긴 구분이다 — 소켓이 1개일 때는 '끊김 = 아무도 못 받음'
-    이었지만, 이제 한 명이 끊겨도 나머지가 받고 있으면 그 문장은 유실이 아니다.
+    listener-target-lang D-9: 순단 유실 = 끊긴 청취자가 연결돼 있었다면 받았을
+    문장 수. 같은 언어의 다른 소켓(dev-y)이 m1 을 받았어도 dev-x 는 m1 을
+    놓쳤으므로 dev-x 의 blip 에 1 이 적혀야 한다 (이전 규칙: 0).
     """
     rec = FakeRecorder()
     hub = WebSocketHub(blip_recorder=rec)
@@ -505,7 +507,7 @@ async def test_listener_still_attached_does_not_count_as_lost():
     await _attach(hub, ws3, "s1", client_id="dev-x")
     await _drain()
 
-    assert rec.reconnects == [{"blip_id": 1, "flushed_count": 0, "lost_count": 0}]
+    assert rec.reconnects == [{"blip_id": 1, "flushed_count": 0, "lost_count": 1}]
     await _teardown(hub)
 
 

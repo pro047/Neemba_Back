@@ -104,6 +104,7 @@ async def lifespan(app: FastAPI):
             translator=translator,
             pusher=pusher,
             context_sentences=get_deepl_context_sentences(),
+            listeners=hub,
         )
 
         app.state.hub = hub

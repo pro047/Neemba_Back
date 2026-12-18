@@ -781,6 +781,56 @@
         "type": "prometheus",
         "uid": "${DS}"
       }
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "언어 채널별 청취자·미전달·전송 실패",
+      "gridPos": {
+        "x": 0,
+        "y": 61,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS}"
+          },
+          "expr": "sum by (lang) (neemba_hub_channel_listeners)",
+          "legendFormat": "{{lang}} listeners"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS}"
+          },
+          "expr": "sum by (lang) (increase(neemba_hub_channel_undelivered_total[5m]))",
+          "legendFormat": "{{lang}} undelivered 5m"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS}"
+          },
+          "expr": "sum by (lang) (increase(neemba_hub_channel_send_failed_total[5m]))",
+          "legendFormat": "{{lang}} send failed 5m"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS}"
+      }
     }
   ]
 }
