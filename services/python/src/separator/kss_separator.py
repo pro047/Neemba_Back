@@ -302,11 +302,15 @@ class SentenceSeparator:
         while not self._stop:
             item = await self.sentence_queue.get()
             metrics.set_sentence_queue_depth(self.sentence_queue.qsize())
+            # Which loss to count if this sentence raises; updated as the
+            # stages pass. Before translation no single language is at stake.
+            record_loss = metrics.record_push_failed
+            lost_lang = metrics.ALL_LANGS
             try:
                 # Judged at the single outlet, before translate, so a dropped
                 # sentence costs no DeepL call either.
                 if self._is_replayed(item):
-                    metrics.record_duplicate_dropped()
+                    metrics.record_duplicate_dropped(item.session_id)
                     # The only record a dropped sentence leaves: nothing reaches
                     # the DB or the screen, so a false positive is undebuggable
                     # without the text.
@@ -322,6 +326,8 @@ class SentenceSeparator:
                 target_language = item.target_lang or 'en-US'
                 context = self._context_for(item.session_id)
                 started = time.perf_counter()
+                record_loss = metrics.record_translate_failed
+                lost_lang = target_language
                 try:
                     translated = self.translator.translate(
                         item.source_text, target_language=target_language,
@@ -336,6 +342,7 @@ class SentenceSeparator:
                     # exact tail this metric exists to expose.
                     metrics.observe_translate_duration(
                         time.perf_counter() - started)
+                record_loss = metrics.record_push_failed
                 await self.pusher.push_to_client(
                     translated,
                     item.sequence,
@@ -351,6 +358,7 @@ class SentenceSeparator:
             except Exception as exc:
                 # One failed translation must not kill the pipeline task; the
                 # sentence is logged and dropped (retry policy is a follow-up).
+                record_loss(item.session_id, lost_lang)
                 print(
                     f'separator: translate/push failed, sentence dropped '
                     f'(session={item.session_id} seq={item.sequence}): {exc!r}')
@@ -396,6 +404,7 @@ class SentenceSeparator:
     async def _translate_and_push(self, item: PendingSentence, lang: str,
                                   context: str | None) -> None:
         started = time.perf_counter()
+        record_loss = metrics.record_translate_failed
         try:
             try:
                 # DeepL's client is synchronous; run it in a thread so a slow
@@ -406,6 +415,7 @@ class SentenceSeparator:
             finally:
                 metrics.observe_translate_duration(
                     time.perf_counter() - started)
+            record_loss = metrics.record_push_failed
             await self.pusher.push_to_client(
                 translated,
                 item.sequence,
@@ -419,6 +429,7 @@ class SentenceSeparator:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            record_loss(item.session_id, lang)
             print(
                 f'separator: translate/push failed, sentence dropped '
                 f'(session={item.session_id} seq={item.sequence} lang={lang}): '

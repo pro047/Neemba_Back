@@ -560,11 +560,15 @@ class WebSocketHub:
         raw_text = payload.get('sentence')
         if raw_text is None:
             print('hub: skip send, sentence is None')
+            metrics.record_empty_translation_skipped(
+                session_id, resolve_listener_lang(target_lang)[0])
             return
 
         text = str(raw_text)
         if text.strip() == '':
             print('hub: skip send, empty sentence')
+            metrics.record_empty_translation_skipped(
+                session_id, resolve_listener_lang(target_lang)[0])
             return
 
         async with self._lock:
