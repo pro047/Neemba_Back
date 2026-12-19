@@ -87,6 +87,45 @@ _duplicate_dropped = Counter(
     'neemba_separator_duplicate_dropped_total',
     'Sentences dropped as an STT replay of an already published span',
 )
+# Partial-loss series. Each event bumps an unlabelled total (what the monitor
+# rule judges) and a labelled twin under a NEW name (what the alert text breaks
+# down) -- same split as send_failed above. The detail children are not removed
+# on session detach: a loss right before the end would vanish before the next
+# scrape. They are bounded by (session, lang) pairs that ever lost a sentence.
+_translate_failed = Counter(
+    'neemba_separator_translate_failed_total',
+    'Sentences dropped because the DeepL call failed',
+)
+_translate_failed_detail = Counter(
+    'neemba_separator_translate_failed_detail_total',
+    'DeepL failures by session and language',
+    ['sessionId', 'lang'],
+)
+_push_failed = Counter(
+    'neemba_separator_push_failed_total',
+    'Sentences dropped by a failure outside the DeepL call',
+)
+_push_failed_detail = Counter(
+    'neemba_separator_push_failed_detail_total',
+    'Non-DeepL drops by session and language',
+    ['sessionId', 'lang'],
+)
+_empty_translation_skipped = Counter(
+    'neemba_hub_empty_translation_skipped_total',
+    'Sends skipped because the translation was None or blank',
+)
+_empty_translation_skipped_detail = Counter(
+    'neemba_hub_empty_translation_skipped_detail_total',
+    'Skipped empty translations by session and language',
+    ['sessionId', 'lang'],
+)
+_duplicate_dropped_detail = Counter(
+    'neemba_separator_duplicate_dropped_detail_total',
+    'STT replay drops by session',
+    ['sessionId'],
+)
+# lang label when the sentence was lost before per-language fan-out
+ALL_LANGS = '*'
 
 # 성능 계기 3종 (perf-test-plan.md §5). node 는 collectDefaultMetrics 로
 # nodejs_eventloop_lag_* 를 공짜로 내지만 python 에는 없고, 블로킹이 있는 곳은
@@ -230,11 +269,41 @@ def set_sentence_queue_depth(depth: int) -> None:
     _sentence_queue_depth.set(depth)
 
 
-def record_duplicate_dropped() -> None:
+def record_duplicate_dropped(session_id: str | None = None) -> None:
     # 차단된 문장은 DB 에도 화면에도 남지 않는다 — 이 카운터가 유일한 흔적이고,
     # 오차단을 사후에 세는 수단도 이것뿐이다. 138분당 1회 빈도라서 증분 0 은
     # 실패가 아니다(무증분과 미작동은 오프라인 시뮬레이션이 구분한다).
-    _duplicate_dropped.inc()
+    try:
+        _duplicate_dropped.inc()
+        if session_id is not None:
+            _duplicate_dropped_detail.labels(session_id).inc()
+    except Exception as exc:
+        print(f'metrics: record failed: {exc!r}')
+
+
+# The loss recorders below never raise: they are called from inside the
+# separator's except handler, where a second exception would end the single
+# push task and stop translation for every session.
+def _record_loss(total: Counter, detail: Counter,
+                 session_id: str, lang: str) -> None:
+    try:
+        total.inc()
+        detail.labels(session_id or '', lang).inc()
+    except Exception as exc:
+        print(f'metrics: record failed: {exc!r}')
+
+
+def record_translate_failed(session_id: str, lang: str) -> None:
+    _record_loss(_translate_failed, _translate_failed_detail, session_id, lang)
+
+
+def record_push_failed(session_id: str, lang: str) -> None:
+    _record_loss(_push_failed, _push_failed_detail, session_id, lang)
+
+
+def record_empty_translation_skipped(session_id: str, lang: str) -> None:
+    _record_loss(_empty_translation_skipped, _empty_translation_skipped_detail,
+                 session_id, lang)
 
 
 async def sample_event_loop_lag(
