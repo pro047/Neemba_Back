@@ -43,6 +43,8 @@
 - [ ] 그 언어의 청취자가 0명이라 송출되지 않은 문장은 기록되지 않는다 — 확인: 테스트
 - [ ] STT 스트림이 회전(약 285초마다, `services/node/src/usecases/StreamOrchestrator.ts:56`)해 오디오 오프셋이 0 으로 돌아가도, 회전 직전·직후 문장의 기록값이 회전 때문에 튀지 않는다 — 확인: 테스트
 - [ ] 오디오 끝 시각을 모르는 메시지(필드 없음 — 예: 배포 직후 큐에 남은 옛 메시지)는 기록하지 않고, 송출은 지금처럼 된다 — 확인: 테스트
+- [ ] STT 어댑터는 v2 응답의 `resultEndOffset` 을 밀리초로 읽어 넘긴다 (SDK 형식의 응답 객체를 넣어 확인) — 확인: 테스트
+- [ ] 어댑터 수정 뒤에도 같은 STT 결과 열(interim·final 순서·글자 동일)에 대해 node 가 publish 하는 문장 열은 수정 전과 같다 — 중복 제거 키 변화로 문장이 늘거나 쪼개지지 않는다 — 확인: 테스트
 - [ ] 대시보드 맨 위 줄에 지연 패널이 있고 언어마다 선이 그려진다 — 확인: 테스트 (`perf.json` 정적 검사, 지표 이름 계약은 `test_perf_dashboard.py`) + 수동 (dev 실물)
 
 ### US-4: PC 와 폰 둘 다에서 읽힌다
@@ -88,7 +90,8 @@
 - nginx: 모니터 서버 블록의 `location /`(`infra/nginx/nginx.conf:306-310`)이 지금 모니터 정적 페이지다. `/grafana/`(`:260`)에는 `frame-ancestors 'self'`(`:279`)가 있다. `neemba.app/monitor…` 은 `monitor.neemba.app$1` 로 301(`:82-86`). dev nginx 는 `infra/nginx/dev/nginx.conf`
 - Grafana 는 `GF_SERVER_ROOT_URL=https://monitor.neemba.app/grafana/`·`SERVE_FROM_SUB_PATH`(`docker-compose.prod.yml:326-327`)로 서브패스에서 돈다. `docker-compose.dev.yml` 은 gitignore 라 dev 반영은 작업자 맥에만 남는다(핸드오프 §2 큐 14번 ④)
 - 모니터 정적 자원은 상대 경로(`index.html:9` `style.css`, `:142` `app.js`)다. API·WS URL 이 절대 경로인지는 설계에서 확인한다
-- 오디오 끝 시각 재료: STT 결과의 `resultEndTimeMs`(`services/node/src/adapters/googleSttV2.ts:56,72`)가 `onSttResult`(`services/node/src/usecases/InterimChunkOrchestratotr.ts:37`)까지 온다. 이 값은 **STT 스트림 시작 기준 오디오 오프셋**이고 스트림 회전(`StreamOrchestrator.ts:56`, 285초) 때마다 0 으로 돌아간다. 오디오가 실시간 속도로 들어온다는 전제로 벽시계로 바꾼다(추정 — RTMP 라이브)
+- **오디오 끝 시각 재료 — 지금은 항상 0 이다 (2026-12-20 impl BLOCKED 로 발견, 코드 확인)**: 어댑터가 SDK v2 응답에 없는 `result.resultEndTimeMs` 를 읽는다(`services/node/src/adapters/googleSttV2.ts:56,72`). v2 의 실제 필드는 `resultEndOffset`(`google.protobuf.IDuration`, `@google-cloud/speech` `protos.d.ts` v2 `IStreamingRecognitionResult`)이고, 없는 필드를 `toMillis(undefined)` 가 0 으로 바꾼다(`googleSttV2.ts:11-12`). **이 기능은 어댑터가 `resultEndOffset` 을 읽도록 고치는 것을 범위에 포함한다** (진성 결정 2026-12-20). 고친 값은 **STT 스트림 시작 기준 오디오 오프셋**이고 스트림 회전(`StreamOrchestrator.ts:56`, 285초) 때마다 0 으로 돌아간다. 오디오가 실시간 속도로 들어온다는 전제로 벽시계로 바꾼다(추정 — RTMP 라이브)
+- **어댑터 수정의 부수 효과 — 설계에서 반드시 다룬다**: 이 값은 interim 중복 제거 키 `${sessionId} : ${segmentId} : ${endTimeMilliseconds}`(`services/node/src/sessions/createSentenceSession.ts:32`)에 들어간다. 지금은 늘 0 이라 키가 사실상 (세션, segment)이고 같은 글자의 interim 이 걸러진다(`:36`). 실제 오프셋이 들어오면 결과마다 키가 달라져 이 거름이 약해진다 — 자막 중복·쪼개짐으로 이어지는지는 미측정이다
 - node→python 메시지 `PublishEvent`(`services/node/src/ports/transcriptPublisher.ts:1-11`)에는 지금 `createdAt`(publish 시각, `InterimChunkOrchestratotr.ts:165`)만 있다 — node·python 사이 메시지 계약 변경이다
 - 문장 경계는 node 가 interim 에서 확정한다(sentence-boundary-latch). interim 의 `resultEndTimeMs` 는 경계 뒤 글자까지 포함할 수 있어 값이 약간 작게(늦게 시작) 나올 수 있다(추정)
 - python 송출 지점: `broadcast_to_session`(`services/python/src/ws/websocket.py:504`). 언어별 번역 경로와 옛 경로가 따로 있다(partial-loss-alert PRD §7) — 한 경로만 검증하면 다른 경로가 빠진다
