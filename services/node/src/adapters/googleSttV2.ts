@@ -53,7 +53,7 @@ export class GoogleSttV2Adapter implements SpeechToTextPort {
             isFinal: true,
             transcriptText: alternative.transcript ?? "",
             confidence: alternative.confidence,
-            resultEndTimeMs: toMillis(result.resultEndTimeMs),
+            resultEndTimeMs: toMillis(result.resultEndOffset),
           });
           continue;
         }
@@ -69,7 +69,7 @@ export class GoogleSttV2Adapter implements SpeechToTextPort {
           isFinal: false,
           transcriptText: transcript,
           confidence: alternative.confidence,
-          resultEndTimeMs: toMillis(result.resultEndTimeMs),
+          resultEndTimeMs: toMillis(result.resultEndOffset),
         });
       }
     });

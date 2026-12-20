@@ -59,6 +59,7 @@ class Pusher:
         source_lang: str | None = None,
         target_lang: str | None = None,
         confidence: float | None = None,
+        audio_end_at: float | None = None,
     ) -> None:
         # 1) Client delivery — hot path, must not be blocked by capture.
         # session_id gates the hub: translations for a session that is not live
@@ -73,6 +74,7 @@ class Pusher:
                 "isFinal": True,
             },
             target_lang=target_lang,
+            audio_end_at=audio_end_at,
         )
 
         # 2) Monitoring capture — fire-and-forget, isolated. Only when we have

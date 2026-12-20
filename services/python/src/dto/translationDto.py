@@ -10,6 +10,7 @@ class TranslationRequestDto:
     target_lang: str
     source_lang: str
     confidence: float = 0.0
+    audio_end_at: float | None = None  # epoch seconds
 
 
 @dataclass

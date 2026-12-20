@@ -329,6 +329,12 @@ services:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
       GF_USERS_ALLOW_SIGN_UP: "false"
+      # Monitor cell of the control-room dashboard (text panel iframe). The
+      # default false adds sandbox="" to the iframe, so the monitor script never
+      # runs (2026-12-20 sandbox test, PRD §8). This turns off HTML sanitizing for
+      # EVERY text panel: safe only while panels come from provisioning and
+      # anonymous users stay Viewer — revisit if Editors or HTML-from-data appear.
+      GF_PANELS_DISABLE_SANITIZE_HTML: "true"
     volumes:
       - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
       - grafana-data:/var/lib/grafana

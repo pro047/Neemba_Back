@@ -101,6 +101,7 @@ class PendingSentence:
     source_lang: str | None
     target_lang: str | None
     confidence: float
+    audio_end_at: float | None = None
 
 
 class Pusher(Protocol):
@@ -115,6 +116,7 @@ class Pusher(Protocol):
         source_lang: str | None = None,
         target_lang: str | None = None,
         confidence: float | None = None,
+        audio_end_at: float | None = None,
     ): ...
 
 
@@ -207,6 +209,7 @@ class SentenceSeparator:
                     source_lang=event.source_lang,
                     target_lang=event.target_lang,
                     confidence=event.confidence,
+                    audio_end_at=event.audio_end_at,
                 ))
                 # Depth is sampled at both ends of the queue — here (arrival)
                 # and in _push_loop (drain). Only the producer side shows a
@@ -352,6 +355,7 @@ class SentenceSeparator:
                     source_lang=item.source_lang,
                     target_lang=target_language,
                     confidence=item.confidence,
+                    audio_end_at=item.audio_end_at,
                 )
             except asyncio.CancelledError:
                 raise
@@ -425,6 +429,7 @@ class SentenceSeparator:
                 source_lang=item.source_lang,
                 target_lang=lang,
                 confidence=item.confidence,
+                audio_end_at=item.audio_end_at,
             )
         except asyncio.CancelledError:
             raise

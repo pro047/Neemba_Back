@@ -343,17 +343,70 @@ def test_one_timeseries_panel_overlays_python_loop_lag_with_python_cpu():
 
 # --- T9 ------------------------------------------------------------------------
 
+_BY_CLAUSE = re.compile(r"\bby\s*\(([^)]*)\)")
+
+
+def _by_clause_keeps_le(expr: str) -> bool:
+    """True when some `by (...)` clause lists `le` (alone or with other labels).
+
+    `by (le)` and `by (le, lang)` both keep the bucket boundary that
+    histogram_quantile needs; `by (lang)` drops it and yields no data.
+    """
+    for clause in _BY_CLAUSE.findall(expr):
+        labels = {label.strip() for label in clause.split(",")}
+        if "le" in labels:
+            return True
+    return False
+
+
+def bad_bucket_exprs(exprs: list[str]) -> list[str]:
+    """_bucket exprs that are not histogram_quantile(... by (le[, ...]))."""
+    return [
+        e for e in exprs
+        if "_bucket" in e
+        and (not e.startswith("histogram_quantile(") or not _by_clause_keeps_le(e))
+    ]
+
+
 def test_bucket_exprs_use_histogram_quantile_over_sum_by_le():
     dashboard = load_dashboard()
     bucket_exprs = [t["expr"] for _, t in iter_targets(dashboard) if "_bucket" in t["expr"]]
     assert bucket_exprs, "dashboard has no _bucket exprs"
 
-    bad = [
-        e for e in bucket_exprs
-        if not e.startswith("histogram_quantile(") or "by (le)" not in e
-    ]
+    bad = bad_bucket_exprs(bucket_exprs)
 
-    assert bad == [], f"_bucket exprs that do not use histogram_quantile(... by (le)): {bad}"
+    assert bad == [], f"_bucket exprs that do not use histogram_quantile(... by (le[, ...])): {bad}"
+
+
+# AC-19: the widened T9 accepts `by (le, lang)` but still rejects a by clause
+# without `le` and a bare rate over buckets (mutation self-check).
+def test_ac19_bucket_check_accepts_le_with_lang_and_rejects_missing_le_or_quantile():
+    # Arrange
+    good_by_le = (
+        "histogram_quantile(0.95, sum(rate(x_bucket[$__rate_interval])) by (le))"
+    )
+    good_by_le_lang = (
+        "histogram_quantile(0.95, sum(rate(x_bucket[$__rate_interval])) by (le, lang))"
+    )
+    no_le = "histogram_quantile(0.95, sum(rate(x_bucket[5m])) by (lang))"
+    no_quantile = "rate(x_bucket[5m])"
+    plain_sum_by_lang = "sum(rate(x_bucket[5m])) by (lang)"
+
+    # Act
+    bad = bad_bucket_exprs(
+        [good_by_le, good_by_le_lang, no_le, no_quantile, plain_sum_by_lang])
+
+    # Assert
+    assert bad == [no_le, no_quantile, plain_sum_by_lang]
+
+    # The real dashboard with one target mutated to drop `le` must be reported.
+    dashboard = load_dashboard()
+    mutated = copy.deepcopy(dashboard)
+    target = next(t for _, t in iter_targets(mutated) if "_bucket" in t["expr"])
+    target["expr"] = plain_sum_by_lang
+    mutated_bad = bad_bucket_exprs(
+        [t["expr"] for _, t in iter_targets(mutated)])
+    assert mutated_bad == [plain_sum_by_lang]
 
 
 # --- T10 -----------------------------------------------------------------------

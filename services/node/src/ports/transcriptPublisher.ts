@@ -8,6 +8,9 @@ export type PublishEvent = {
   targetLanguage: string;
   sampleRateHz: number;
   createdAt: string;
+  // Epoch ms the sentence's audio reached the server; the key is omitted when
+  // unknown. The python hub measures delivery latency from it.
+  audioEndAtMs?: number;
 };
 
 export interface TranscriptPublisherPort {
