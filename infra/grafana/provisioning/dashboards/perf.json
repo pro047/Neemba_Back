@@ -29,6 +29,24 @@
         },
         "hide": 0,
         "refresh": 1
+      },
+      {
+        "name": "session",
+        "label": "세션",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "neemba-pg"
+        },
+        "query": "SELECT session_id AS __value, to_char(started_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') || ' · ' || session_id AS __text FROM app.sessions ORDER BY started_at DESC, session_id DESC",
+        "definition": "SELECT session_id AS __value, to_char(started_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') || ' · ' || session_id AS __text FROM app.sessions ORDER BY started_at DESC, session_id DESC",
+        "refresh": 2,
+        "sort": 0,
+        "multi": false,
+        "includeAll": false,
+        "hide": 0,
+        "current": {},
+        "options": []
       }
     ]
   },
@@ -88,11 +106,11 @@
     },
     {
       "id": 22,
-      "type": "text",
-      "title": "실시간 자막 (모니터)",
+      "type": "table",
+      "title": "세션 메시지 (최신순)",
       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS}"
+        "type": "grafana-postgresql-datasource",
+        "uid": "neemba-pg"
       },
       "gridPos": {
         "x": 12,
@@ -100,10 +118,33 @@
         "w": 12,
         "h": 14
       },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "cellOptions": {
+              "type": "auto",
+              "wrapText": true
+            }
+          }
+        },
+        "overrides": []
+      },
       "options": {
-        "mode": "html",
-        "content": "<iframe src=\"/monitor/\" title=\"neemba monitor\" style=\"width:100%;height:100%;border:0\"></iframe>"
-      }
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "neemba-pg"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT created_at AS \"시각\", target_lang AS \"언어\", source_text AS \"원문\", translated_text AS \"번역\" FROM app.translations WHERE session_id = ${session:sqlstring} ORDER BY created_at DESC, id DESC LIMIT 200"
+        }
+      ]
     },
     {
       "id": 1,
