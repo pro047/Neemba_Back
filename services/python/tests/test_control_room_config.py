@@ -275,7 +275,7 @@ def test_ac37_single_neemba_pg_table_panel_reads_selected_session_translations()
     assert 'session_id = ${session:sqlstring}' in sql
     assert 'ORDER BY created_at DESC' in sql
     assert re.search(r'\bLIMIT 200\b', sql), sql
-    for column in ('created_at', 'source_text', 'translated_text', 'target_lang'):
+    for column in ('created_at', 'source_text', 'translated_text'):
         assert column in sql, column
 
 
@@ -590,3 +590,46 @@ def test_ac22_dev_keeps_existing_monitor_locations():
     # Assert
     assert 'return 301 /monitor/;' in locs['= /monitor']
     assert 'try_files $uri $uri/ /monitor/index.html;' in locs['/monitor']
+
+# ---------- session label & narrow columns (2026-12-21 dev 390px follow-up) ----
+
+# The label shows the short id (8 chars, same as the monitor and Discord alerts)
+# and the languages that already have rows, so a sentence shown twice in two
+# languages is not mistaken for a duplicate send.
+def test_session_label_shows_short_id_and_languages_from_translations():
+    # Arrange
+    var = session_variables(load_dashboard())[0]
+
+    # Act
+    sql = _variable_sql(var)
+
+    # Assert
+    assert 'left(session_id::text, 8)' in sql
+    assert 'string_agg(DISTINCT t.target_lang' in sql
+    assert 'FROM app.translations t WHERE t.session_id = app.sessions.session_id' in sql
+
+
+# On 390px the time and language columns took the width and pushed the source
+# and translation off screen. Time is HH:MM:SS in KST with a fixed width; the
+# language column is dropped because the session label already lists languages.
+def test_message_table_time_is_hh_mm_ss_narrow_and_has_no_language_column():
+    # Arrange
+    panel = message_panels(load_dashboard())[0]
+
+    # Act
+    sql = panel['targets'][0]['rawSql']
+    widths = {
+        o['matcher']['options']: {p['id']: p['value'] for p in o['properties']}.get('custom.width')
+        for o in panel['fieldConfig']['overrides']
+        if o['matcher']['id'] == 'byName'
+    }
+
+    # Assert
+    assert "to_char(created_at AT TIME ZONE 'Asia/Seoul', 'HH24:MI:SS') AS \"시각\"" in sql
+    time_width = widths.get('시각')
+    assert time_width is not None and time_width <= 90
+    # Grafana's default 150px column minimum made 80 + 150 + 150 overflow 390px.
+    min_width = panel['fieldConfig']['defaults']['custom'].get('minWidth')
+    assert min_width is not None and min_width <= 120
+    assert 'target_lang' not in sql
+    assert '언어' not in widths

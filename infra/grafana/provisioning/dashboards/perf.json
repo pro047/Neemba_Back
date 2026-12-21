@@ -38,8 +38,8 @@
           "type": "grafana-postgresql-datasource",
           "uid": "neemba-pg"
         },
-        "query": "SELECT session_id AS __value, to_char(started_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') || ' · ' || session_id AS __text FROM app.sessions ORDER BY started_at DESC, session_id DESC",
-        "definition": "SELECT session_id AS __value, to_char(started_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') || ' · ' || session_id AS __text FROM app.sessions ORDER BY started_at DESC, session_id DESC",
+        "query": "SELECT session_id AS __value, to_char(started_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') || ' · ' || left(session_id::text, 8) || coalesce(' · ' || (SELECT string_agg(DISTINCT t.target_lang, ', ' ORDER BY t.target_lang) FROM app.translations t WHERE t.session_id = app.sessions.session_id), '') AS __text FROM app.sessions ORDER BY started_at DESC, session_id DESC",
+        "definition": "SELECT session_id AS __value, to_char(started_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') || ' · ' || left(session_id::text, 8) || coalesce(' · ' || (SELECT string_agg(DISTINCT t.target_lang, ', ' ORDER BY t.target_lang) FROM app.translations t WHERE t.session_id = app.sessions.session_id), '') AS __text FROM app.sessions ORDER BY started_at DESC, session_id DESC",
         "refresh": 2,
         "sort": 0,
         "multi": false,
@@ -121,13 +121,18 @@
       "fieldConfig": {
         "defaults": {
           "custom": {
+            "minWidth": 100,
             "cellOptions": {
               "type": "auto",
               "wrapText": true
             }
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "시각" },
+            "properties": [{ "id": "custom.width", "value": 80 }]
+          }        ]
       },
       "options": {
         "showHeader": true
@@ -142,7 +147,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT created_at AS \"시각\", target_lang AS \"언어\", source_text AS \"원문\", translated_text AS \"번역\" FROM app.translations WHERE session_id = ${session:sqlstring} ORDER BY created_at DESC, id DESC LIMIT 200"
+          "rawSql": "SELECT to_char(created_at AT TIME ZONE 'Asia/Seoul', 'HH24:MI:SS') AS \"시각\", source_text AS \"원문\", translated_text AS \"번역\" FROM app.translations WHERE session_id = ${session:sqlstring} ORDER BY created_at DESC, id DESC LIMIT 200"
         }
       ]
     },
