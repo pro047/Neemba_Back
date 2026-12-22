@@ -15,6 +15,7 @@ type Stt = {
   resultEndTimeMs: number;
   segmentId: number;
   sessionId: string;
+  audioEndAtMs?: number;
 };
 
 const stt = (
@@ -347,6 +348,194 @@ describe("InterimChunkOrchestrator — segment and final resets", () => {
       "둘째 문장입니다",
       "첫째 문장입니다.",
     ]);
+  });
+});
+
+// grafana-control-room AC-4: every published sentence carries the
+// audioEndAtMs of the STT result that released it, on all three release
+// paths (interim/final, silence flush, segment-boundary flush).
+describe("InterimChunkOrchestrator — audioEndAtMs on published sentences (AC-4)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-20T00:00:00Z"));
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  const audioEnds = (published: PublishEvent[]) =>
+    published.map((e) => [
+      e.transcriptText,
+      (e as PublishEvent & { audioEndAtMs?: number }).audioEndAtMs,
+    ]);
+
+  // AC-4 ①
+  it("AC-4: interim 1건이 문장 2개를 확정하면 두 이벤트 모두 그 결과의 audioEndAtMs 를 실어야 한다", async () => {
+    // Arrange
+    const { published, publisher } = createFakePublisher();
+    const orchestrator = new InterimChunkOrchestrator(publisher);
+
+    // Act
+    await orchestrator.onSttResult(
+      stt("첫째 문장입니다. 둘째 문장입니다. 셋째", { audioEndAtMs: 5000 })
+    );
+    await settle();
+
+    // Assert
+    expect(audioEnds(published)).toEqual([
+      ["첫째 문장입니다.", 5000],
+      ["둘째 문장입니다.", 5000],
+    ]);
+  });
+
+  // AC-4 ①: each result's own value, not the first one's
+  it("AC-4: 문장마다 그 문장을 확정한 결과의 audioEndAtMs 를 실어야 한다", async () => {
+    // Arrange
+    const { published, publisher } = createFakePublisher();
+    const orchestrator = new InterimChunkOrchestrator(publisher);
+
+    // Act
+    await orchestrator.onSttResult(
+      stt("첫째 문장입니다. 둘", { audioEndAtMs: 1000 })
+    );
+    await orchestrator.onSttResult(
+      stt("첫째 문장입니다. 둘째 문장입니다. 셋", { audioEndAtMs: 2000 })
+    );
+    await settle();
+
+    // Assert
+    expect(audioEnds(published)).toEqual([
+      ["첫째 문장입니다.", 1000],
+      ["둘째 문장입니다.", 2000],
+    ]);
+  });
+
+  // AC-4 ① (final path)
+  it("AC-4: final 로 확정된 꼬리 문장은 final 결과의 audioEndAtMs 를 실어야 한다", async () => {
+    // Arrange
+    const { published, publisher } = createFakePublisher();
+    const orchestrator = new InterimChunkOrchestrator(publisher);
+    await orchestrator.onSttResult(
+      stt("첫째 문장입니다. 둘째", { audioEndAtMs: 1000 })
+    );
+
+    // Act
+    await orchestrator.onSttResult(
+      stt("첫째 문장입니다. 둘째 문장입니다", {
+        isFinal: true,
+        audioEndAtMs: 9000,
+      })
+    );
+    await vi.advanceTimersByTimeAsync(5000);
+
+    // Assert
+    expect(audioEnds(published)).toEqual([
+      ["첫째 문장입니다.", 1000],
+      ["둘째 문장입니다", 9000],
+    ]);
+  });
+
+  // AC-4 ②
+  it("AC-4: 무음 flush 로 나간 꼬리는 타이머를 건 마지막 결과의 audioEndAtMs 를 실어야 한다", async () => {
+    // Arrange
+    const { published, publisher } = createFakePublisher();
+    const orchestrator = new InterimChunkOrchestrator(publisher);
+    await orchestrator.onSttResult(
+      stt("기도하겠습니다 하나님", { audioEndAtMs: 6000 })
+    );
+    await vi.advanceTimersByTimeAsync(500);
+    await orchestrator.onSttResult(
+      stt("기도하겠습니다 하나님 아버지", { audioEndAtMs: 7000 })
+    );
+
+    // Act
+    await vi.advanceTimersByTimeAsync(SILENCE_MS);
+
+    // Assert
+    expect(audioEnds(published)).toEqual([
+      ["기도하겠습니다 하나님 아버지", 7000],
+    ]);
+  });
+
+  // AC-4 ③
+  it("AC-4: 세그먼트 경계 flush 로 나간 옛 꼬리는 옛 세그먼트 마지막 결과의 audioEndAtMs 를 실어야 한다", async () => {
+    // Arrange
+    const { published, publisher } = createFakePublisher();
+    const orchestrator = new InterimChunkOrchestrator(publisher);
+    await orchestrator.onSttResult(
+      stt("안녕하세요 여러분", { segmentId: 1, audioEndAtMs: 1111 })
+    );
+    await orchestrator.onSttResult(
+      stt("안녕하세요 여러분 반갑", { segmentId: 1, audioEndAtMs: 2222 })
+    );
+
+    // Act: the first result of segment 2 releases segment 1's tail.
+    await orchestrator.onSttResult(
+      stt("다음 세그먼트입니다. 오늘", { segmentId: 2, audioEndAtMs: 333 })
+    );
+    await settle();
+
+    // Assert
+    expect(
+      published.map((e) => [
+        e.transcriptText,
+        e.segmentId,
+        (e as PublishEvent & { audioEndAtMs?: number }).audioEndAtMs,
+      ])
+    ).toEqual([
+      ["안녕하세요 여러분 반갑", 1, 2222],
+      ["다음 세그먼트입니다.", 2, 333],
+    ]);
+  });
+
+  // AC-4 ④
+  it("AC-4: 입력에 audioEndAtMs 가 없으면 이벤트에 audioEndAtMs 키가 없어야 한다", async () => {
+    // Arrange
+    const { published, publisher } = createFakePublisher();
+    const orchestrator = new InterimChunkOrchestrator(publisher);
+
+    // Act
+    await orchestrator.onSttResult(stt("첫째 문장입니다. 둘째"));
+    await vi.advanceTimersByTimeAsync(SILENCE_MS);
+
+    // Assert
+    expect(published.map((e) => e.transcriptText)).toEqual([
+      "첫째 문장입니다.",
+      "둘째",
+    ]);
+    for (const event of published) {
+      expect("audioEndAtMs" in event).toBe(false);
+      expect(JSON.parse(JSON.stringify(event))).not.toHaveProperty(
+        "audioEndAtMs"
+      );
+    }
+  });
+
+  // AC-4 ④ boundary: a later result without the value never inherits an
+  // earlier result's value
+  it("AC-4: 값 있는 결과 뒤에 값 없는 결과가 확정한 문장은 audioEndAtMs 키가 없어야 한다", async () => {
+    // Arrange
+    const { published, publisher } = createFakePublisher();
+    const orchestrator = new InterimChunkOrchestrator(publisher);
+    await orchestrator.onSttResult(
+      stt("첫째 문장입니다. 둘", { audioEndAtMs: 1000 })
+    );
+
+    // Act
+    await orchestrator.onSttResult(stt("첫째 문장입니다. 둘째 문장입니다. 셋"));
+    await settle();
+
+    // Assert
+    expect(published.map((e) => e.transcriptText)).toEqual([
+      "첫째 문장입니다.",
+      "둘째 문장입니다.",
+    ]);
+    expect(
+      (published[0] as PublishEvent & { audioEndAtMs?: number }).audioEndAtMs
+    ).toBe(1000);
+    expect("audioEndAtMs" in published[1]!).toBe(false);
   });
 });
 

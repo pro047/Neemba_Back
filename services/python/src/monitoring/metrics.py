@@ -145,6 +145,14 @@ _translate_duration = Histogram(
     'Wall-clock time of one blocking DeepL translate call',
     buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0),
 )
+# Buckets reach 60s: retries and STT silence flushes are part of this latency.
+_delivery_latency = Histogram(
+    'neemba_hub_delivery_latency_seconds',
+    "Seconds from the end of a sentence's audio reaching the server to its "
+    "translation being handed to that language's listeners",
+    ['lang'],
+    buckets=(0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 21.0, 34.0, 60.0),
+)
 _sentence_queue_depth = Gauge(
     'neemba_sentence_queue_depth',
     'Split sentences waiting for translation in the separator push queue',
@@ -304,6 +312,17 @@ def record_push_failed(session_id: str, lang: str) -> None:
 def record_empty_translation_skipped(session_id: str, lang: str) -> None:
     _record_loss(_empty_translation_skipped, _empty_translation_skipped_detail,
                  session_id, lang)
+
+
+def observe_delivery_latency(lang: str, seconds: float) -> None:
+    """Never raises: it sits on the delivery path, ahead of the sends.
+
+    Negative values (clock skew between node and python) count as 0.
+    """
+    try:
+        _delivery_latency.labels(lang).observe(max(seconds, 0.0))
+    except Exception as exc:
+        print(f'metrics: record failed: {exc!r}')
 
 
 async def sample_event_loop_lag(

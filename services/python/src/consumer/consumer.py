@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 from typing import Protocol
 
 import nats
@@ -33,6 +34,20 @@ def strip_credentials(url: str) -> str:
         return url
     proto, rest = url.split("://", 1) if "://" in url else ("nats", url)
     return f"{proto}://{rest.rsplit('@', 1)[1]}"
+
+
+def parse_audio_end_at(raw: object) -> float | None:
+    """audioEndAtMs (epoch ms) -> epoch seconds, or None.
+
+    Only feeds the latency metric, so a bad value is ignored rather than
+    making the message unparseable.
+    """
+    # bool is an int subclass: True would otherwise read as 1 ms after epoch.
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if not 0 < raw < math.inf:  # also rejects NaN
+        return None
+    return raw / 1000
 
 
 class Separator(Protocol):
@@ -164,6 +179,7 @@ class TranscriptConsumer:
             data["transcriptText"],
             data["targetLanguage"],
             data.get("sourceLanguage"),
+            audio_end_at=parse_audio_end_at(data.get("audioEndAtMs")),
         )
 
     async def _handle_message(self, message: Msg) -> None:

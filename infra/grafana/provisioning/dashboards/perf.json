@@ -29,6 +29,24 @@
         },
         "hide": 0,
         "refresh": 1
+      },
+      {
+        "name": "session",
+        "label": "세션",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "neemba-pg"
+        },
+        "query": "SELECT session_id AS __value, to_char(started_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') || ' · ' || left(session_id::text, 8) || coalesce(' · ' || (SELECT string_agg(DISTINCT t.target_lang, ', ' ORDER BY t.target_lang) FROM app.translations t WHERE t.session_id = app.sessions.session_id), '') AS __text FROM app.sessions ORDER BY started_at DESC, session_id DESC",
+        "definition": "SELECT session_id AS __value, to_char(started_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') || ' · ' || left(session_id::text, 8) || coalesce(' · ' || (SELECT string_agg(DISTINCT t.target_lang, ', ' ORDER BY t.target_lang) FROM app.translations t WHERE t.session_id = app.sessions.session_id), '') AS __text FROM app.sessions ORDER BY started_at DESC, session_id DESC",
+        "refresh": 2,
+        "sort": 0,
+        "multi": false,
+        "includeAll": false,
+        "hide": 0,
+        "current": {},
+        "options": []
       }
     ]
   },
@@ -37,13 +55,110 @@
   },
   "panels": [
     {
+      "id": 21,
+      "type": "timeseries",
+      "title": "처리 지연 — 말 끝 → 송출 (언어별)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 14
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS}"
+          },
+          "expr": "histogram_quantile(0.50, sum(rate(neemba_hub_delivery_latency_seconds_bucket[$__rate_interval])) by (le, lang))",
+          "legendFormat": "{{lang}} p50"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS}"
+          },
+          "expr": "histogram_quantile(0.95, sum(rate(neemba_hub_delivery_latency_seconds_bucket[$__rate_interval])) by (le, lang))",
+          "legendFormat": "{{lang}} p95"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS}"
+          },
+          "expr": "histogram_quantile(0.99, sum(rate(neemba_hub_delivery_latency_seconds_bucket[$__rate_interval])) by (le, lang))",
+          "legendFormat": "{{lang}} p99"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "table",
+      "title": "세션 메시지 (최신순)",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "neemba-pg"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 14
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "minWidth": 100,
+            "cellOptions": {
+              "type": "auto",
+              "wrapText": true
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "시각" },
+            "properties": [{ "id": "custom.width", "value": 80 }]
+          }        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "neemba-pg"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT to_char(created_at AT TIME ZONE 'Asia/Seoul', 'HH24:MI:SS') AS \"시각\", source_text AS \"원문\", translated_text AS \"번역\" FROM app.translations WHERE session_id = ${session:sqlstring} ORDER BY created_at DESC, id DESC LIMIT 200"
+        }
+      ]
+    },
+    {
       "id": 1,
       "type": "row",
       "title": "① 이벤트 루프 — 블로킹 가설 (계획 §3·§5②)",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 0,
+        "y": 14,
         "w": 24,
         "h": 1
       },
@@ -55,7 +170,7 @@
       "title": "python loop lag vs CPU",
       "gridPos": {
         "x": 0,
-        "y": 1,
+        "y": 15,
         "w": 24,
         "h": 8
       },
@@ -131,7 +246,7 @@
       "title": "node event loop lag",
       "gridPos": {
         "x": 0,
-        "y": 9,
+        "y": 23,
         "w": 12,
         "h": 8
       },
@@ -181,7 +296,7 @@
       "title": "DeepL translate 왕복",
       "gridPos": {
         "x": 12,
-        "y": 9,
+        "y": 23,
         "w": 12,
         "h": 8
       },
@@ -258,7 +373,7 @@
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 17,
+        "y": 31,
         "w": 24,
         "h": 1
       },
@@ -270,7 +385,7 @@
       "title": "큐 깊이 — 1차 포화 신호",
       "gridPos": {
         "x": 0,
-        "y": 18,
+        "y": 32,
         "w": 12,
         "h": 8
       },
@@ -311,7 +426,7 @@
       "title": "유실·실패·주입 오류 (5m 증분)",
       "gridPos": {
         "x": 12,
-        "y": 18,
+        "y": 32,
         "w": 12,
         "h": 8
       },
@@ -380,7 +495,7 @@
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 26,
+        "y": 40,
         "w": 24,
         "h": 1
       },
@@ -392,7 +507,7 @@
       "title": "청취자·세션",
       "gridPos": {
         "x": 0,
-        "y": 27,
+        "y": 41,
         "w": 12,
         "h": 8
       },
@@ -433,7 +548,7 @@
       "title": "node fd 사용 / 상한",
       "gridPos": {
         "x": 12,
-        "y": 27,
+        "y": 41,
         "w": 12,
         "h": 8
       },
@@ -475,7 +590,7 @@
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 35,
+        "y": 49,
         "w": 24,
         "h": 1
       },
@@ -487,7 +602,7 @@
       "title": "CPU (cores) by job",
       "gridPos": {
         "x": 0,
-        "y": 36,
+        "y": 50,
         "w": 8,
         "h": 8
       },
@@ -541,7 +656,7 @@
       "title": "RSS by job",
       "gridPos": {
         "x": 8,
-        "y": 36,
+        "y": 50,
         "w": 8,
         "h": 8
       },
@@ -573,7 +688,7 @@
       "title": "python GC collections/s",
       "gridPos": {
         "x": 16,
-        "y": 36,
+        "y": 50,
         "w": 8,
         "h": 8
       },
@@ -606,7 +721,7 @@
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 44,
+        "y": 58,
         "w": 24,
         "h": 1
       },
@@ -618,7 +733,7 @@
       "title": "타겟 up",
       "gridPos": {
         "x": 0,
-        "y": 45,
+        "y": 59,
         "w": 6,
         "h": 8
       },
@@ -663,7 +778,7 @@
       "title": "NATS 연결",
       "gridPos": {
         "x": 6,
-        "y": 45,
+        "y": 59,
         "w": 6,
         "h": 8
       },
@@ -707,7 +822,7 @@
       "title": "무자막 구간(초) — 침묵이지 지연이 아니다",
       "gridPos": {
         "x": 12,
-        "y": 45,
+        "y": 59,
         "w": 6,
         "h": 8
       },
@@ -738,7 +853,7 @@
       "title": "오디오 입력 이상 (5m 증분)",
       "gridPos": {
         "x": 0,
-        "y": 53,
+        "y": 67,
         "w": 24,
         "h": 8
       },
@@ -788,7 +903,7 @@
       "title": "언어 채널별 청취자·미전달·전송 실패",
       "gridPos": {
         "x": 0,
-        "y": 61,
+        "y": 75,
         "w": 24,
         "h": 8
       },
