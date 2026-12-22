@@ -556,6 +556,7 @@ class WebSocketHub:
         payload: Dict[str, Any],
         *,
         target_lang: str | None = None,
+        audio_end_at: float | None = None,
     ) -> None:
         raw_text = payload.get('sentence')
         if raw_text is None:
@@ -599,6 +600,11 @@ class WebSocketHub:
         if not targets:
             print('hub: no connected listener', session_id, lang)
             return
+
+        # 말 끝 → 송출 지연. (문장, 언어)당 1회 — 청취자 수만큼 세면 분위수가
+        # 청취자가 많은 언어 쪽으로 기운다.
+        if audio_end_at is not None:
+            metrics.observe_delivery_latency(code, time.time() - audio_end_at)
 
         # 소켓마다 별개 태스크 → 별개 게이트. 느린 청취자가 다른 청취자의
         # 자막을 막지 못한다 (§7 head-of-line blocking 방지). 참조는 허브가

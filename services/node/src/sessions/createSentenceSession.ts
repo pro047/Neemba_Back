@@ -29,7 +29,9 @@ export function createSentenceSession(
       const text = (p.transcriptText ?? "").trimEnd();
       if (!text) return;
 
-      const key = `${sessionId} : ${segmentId} : ${endTimeMilliseconds}`;
+      // endTime stays out of the key: it moves with every interim, so keying on
+      // it would let the same text through again and re-arm the silence flush.
+      const key = `${sessionId} : ${segmentId}`;
       // A final must always reach the latch: it carries the utterance's last
       // sentence, and Google often sends it with the same key and text as the
       // last interim.

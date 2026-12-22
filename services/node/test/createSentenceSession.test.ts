@@ -118,13 +118,79 @@ describe("createSentenceSession — no heuristic gate on interims", () => {
     expect(onSentence).not.toHaveBeenCalled();
   });
 
-  it("같은 텍스트라도 키(endTime)가 다르면 각각 전달되어야 한다", () => {
+  // AC-25: the dedup key is (session, segment). Once the adapter reads
+  // resultEndOffset, endTime grows on every interim; keeping it in the key
+  // would let every repeated interim through to the latch.
+  it("AC-25: 같은 세션·segment 에서 endTime 만 다른 같은 글자의 non-final interim 은 한 번만 전달되어야 한다", () => {
     // Arrange
     const onSentence = vi.fn();
     const session = createSentenceSession(onSentence);
 
     // Act
     session.handleInterim(interim({ transcriptText: "아멘", resultEndTimeMs: 40 }));
+    session.handleInterim(interim({ transcriptText: "아멘", resultEndTimeMs: 41 }));
+
+    // Assert
+    expect(onSentence).toHaveBeenCalledTimes(1);
+    expect(onSentence).toHaveBeenCalledWith("아멘", false, 40, 0.9, 1, "session-1");
+  });
+
+  // AC-25
+  it("AC-25: 같은 글자라도 segment 가 다르면 각각 전달되어야 한다", () => {
+    // Arrange
+    const onSentence = vi.fn();
+    const session = createSentenceSession(onSentence);
+
+    // Act
+    session.handleInterim(interim({ transcriptText: "아멘", segmentId: 1, resultEndTimeMs: 40 }));
+    session.handleInterim(interim({ transcriptText: "아멘", segmentId: 2, resultEndTimeMs: 40 }));
+
+    // Assert
+    expect(onSentence.mock.calls.map((call) => call[4])).toEqual([1, 2]);
+  });
+
+  // AC-25
+  it("AC-25: 같은 글자라도 세션이 다르면 각각 전달되어야 한다", () => {
+    // Arrange
+    const onSentence = vi.fn();
+    const session = createSentenceSession(onSentence);
+
+    // Act
+    session.handleInterim(interim({ transcriptText: "아멘", sessionId: "session-1" }));
+    session.handleInterim(interim({ transcriptText: "아멘", sessionId: "session-2" }));
+
+    // Assert
+    expect(onSentence.mock.calls.map((call) => call[5])).toEqual(["session-1", "session-2"]);
+  });
+
+  // AC-25: the key only remembers the LAST text, so A → B → A passes all three.
+  it("AC-25: endTime 이 늘며 글자가 A→B→A 로 바뀌면 세 번 모두 전달되어야 한다", () => {
+    // Arrange
+    const onSentence = vi.fn();
+    const session = createSentenceSession(onSentence);
+
+    // Act
+    session.handleInterim(interim({ transcriptText: "아멘", resultEndTimeMs: 100 }));
+    session.handleInterim(interim({ transcriptText: "아멘 할렐루야", resultEndTimeMs: 200 }));
+    session.handleInterim(interim({ transcriptText: "아멘", resultEndTimeMs: 300 }));
+
+    // Assert
+    expect(onSentence.mock.calls.map((call) => [call[0], call[2]])).toEqual([
+      ["아멘", 100],
+      ["아멘 할렐루야", 200],
+      ["아멘", 300],
+    ]);
+  });
+
+  // AC-25: stop(sessionId) still clears the new (session, segment) key.
+  it("AC-25: stop(sessionId) 뒤에는 endTime 이 달라도 같은 글자가 다시 전달되어야 한다", () => {
+    // Arrange
+    const onSentence = vi.fn();
+    const session = createSentenceSession(onSentence);
+    session.handleInterim(interim({ transcriptText: "아멘", resultEndTimeMs: 40 }));
+
+    // Act
+    session.stop("session-1");
     session.handleInterim(interim({ transcriptText: "아멘", resultEndTimeMs: 41 }));
 
     // Assert
@@ -189,5 +255,24 @@ describe("createSentenceSession — final is never swallowed (regression 2026-12
     expect(onSentence).toHaveBeenCalledTimes(2);
     expect(onSentence.mock.calls[1][1]).toBe(true);
     expect(onSentence.mock.calls[1][0]).toBe(text);
+  });
+
+  // AC-25: with endTime out of the key, a final that differs from the last
+  // interim only by endTime must still pass (finals are never deduplicated).
+  it("AC-25: endTime 만 다른 같은 글자의 final 도 isFinal=true 로 전달되어야 한다", () => {
+    // Arrange
+    const onSentence = vi.fn();
+    const session = createSentenceSession(onSentence);
+
+    // Act
+    session.handleInterim(interim({ transcriptText: "아멘", resultEndTimeMs: 30 }));
+    session.handleInterim(interim({ transcriptText: "아멘", resultEndTimeMs: 35 }));
+    session.handleInterim(interim({ transcriptText: "아멘", resultEndTimeMs: 40, isFinal: true }));
+
+    // Assert
+    expect(onSentence.mock.calls.map((call) => [call[1], call[2]])).toEqual([
+      [false, 30],
+      [true, 40],
+    ]);
   });
 });

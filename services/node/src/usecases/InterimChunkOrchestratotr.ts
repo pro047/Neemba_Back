@@ -9,6 +9,7 @@ type PendingSentence = {
   text: string;
   segmentId: number;
   sessionId: string;
+  audioEndAtMs: number | undefined;
 };
 
 // A speaker who stops without punctuation (and without a final) would otherwise
@@ -23,6 +24,9 @@ export class InterimChunkOrchestrator implements IInterfaceOrchestra {
   private publisherStarted = false;
   private readonly silenceFlushMs: number;
   private queue: PendingSentence[] = [];
+  // Audio time of the previous result: the tail shipped at a segment boundary
+  // was heard by the old stream, not by the result that revealed the boundary.
+  private lastAudioEndAtMs: number | undefined;
   private draining: Promise<void> = Promise.resolve();
 
   constructor(
@@ -43,6 +47,7 @@ export class InterimChunkOrchestrator implements IInterfaceOrchestra {
     transcript: string;
     isFinal: boolean;
     resultEndTimeMs: number;
+    audioEndAtMs?: number;
     segmentId: number;
     sessionId: string;
   }) {
@@ -51,7 +56,7 @@ export class InterimChunkOrchestrator implements IInterfaceOrchestra {
     const text = this.normalize(result.transcript);
     if (!text) return;
 
-    const { segmentId, sessionId } = result;
+    const { segmentId, sessionId, audioEndAtMs } = result;
 
     // Everything up to drain() stays synchronous: callers are fire-and-forget,
     // so an await here would let overlapping results interleave in the latch.
@@ -60,22 +65,43 @@ export class InterimChunkOrchestrator implements IInterfaceOrchestra {
     // never be aligned against each other. Ship the tail under the old
     // segment, then forget it.
     if (this.currentSegmentId !== null && segmentId !== this.currentSegmentId) {
-      this.enqueue(this.latch.flushPending(), this.currentSegmentId, sessionId);
+      this.enqueue(
+        this.latch.flushPending(),
+        this.currentSegmentId,
+        sessionId,
+        this.lastAudioEndAtMs
+      );
       this.latch.reset();
     }
     this.currentSegmentId = segmentId;
 
     this.clearSilenceTimer();
     if (result.isFinal) {
-      this.enqueue(this.latch.onFinal(text), segmentId, sessionId);
+      this.enqueue(
+        this.latch.onFinal(text),
+        segmentId,
+        sessionId,
+        audioEndAtMs
+      );
     } else {
-      this.enqueue(this.latch.onInterim(text), segmentId, sessionId);
+      this.enqueue(
+        this.latch.onInterim(text),
+        segmentId,
+        sessionId,
+        audioEndAtMs
+      );
       this.silenceTimer = setTimeout(() => {
         this.silenceTimer = null;
-        this.enqueue(this.latch.flushPending(), segmentId, sessionId);
+        this.enqueue(
+          this.latch.flushPending(),
+          segmentId,
+          sessionId,
+          audioEndAtMs
+        );
         void this.drain();
       }, this.silenceFlushMs);
     }
+    this.lastAudioEndAtMs = audioEndAtMs;
 
     await this.drain();
   }
@@ -85,9 +111,14 @@ export class InterimChunkOrchestrator implements IInterfaceOrchestra {
     return text.trim().replace(/\s+/g, " ");
   }
 
-  private enqueue(sentences: string[], segmentId: number, sessionId: string) {
+  private enqueue(
+    sentences: string[],
+    segmentId: number,
+    sessionId: string,
+    audioEndAtMs: number | undefined
+  ) {
     for (const text of sentences) {
-      this.queue.push({ text, segmentId, sessionId });
+      this.queue.push({ text, segmentId, sessionId, audioEndAtMs });
     }
   }
 
@@ -134,6 +165,9 @@ export class InterimChunkOrchestrator implements IInterfaceOrchestra {
         transcriptText: sentence.text,
         createdAt: new Date().toISOString(),
       };
+      if (sentence.audioEndAtMs !== undefined) {
+        event.audioEndAtMs = sentence.audioEndAtMs;
+      }
 
       try {
         await this.publisher.publish(event);

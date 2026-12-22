@@ -15,14 +15,19 @@ import type { IInterfaceOrchestra } from "../ports/interimOrchestra.js";
 import type { StreamSwitcher } from "../stream/StreamSwitcher.js";
 import type { StreamHandle } from "../ports/streamSwitcher.js";
 import { createSentenceSession } from "../sessions/createSentenceSession.js";
+import { SegmentAudioClock } from "./audioEndClock.js";
 
 type RotationReason = "scheduled" | "error" | "resume";
 
 function makeGoogleHandle(
-  google: ReturnType<SpeechToTextPort["startStreaming"]>
+  google: ReturnType<SpeechToTextPort["startStreaming"]>,
+  onWrite: () => void
 ): StreamHandle {
   return {
-    write: (data: Buffer) => google.writeAudioChunk(data),
+    write: (data: Buffer) => {
+      onWrite();
+      return google.writeAudioChunk(data);
+    },
     close: () => google.stop(),
     isOpen: () => google.isOpen(),
   };
@@ -47,6 +52,7 @@ export class StreamOrchestrator implements AudioConsumerPort {
   // a chunk is proof a publisher exists even when on_publish never fired for
   // this process (2026-08-24 incident).
   private lastAudioAtMs: number | null = null;
+  private readonly audioClock = new SegmentAudioClock();
 
   constructor(
     private readonly sttPort: SpeechToTextPort,
@@ -116,6 +122,11 @@ export class StreamOrchestrator implements AudioConsumerPort {
       ) => {
         if (!text.trim()) return;
 
+        const audioEndAtMs = this.audioClock.audioEndAtMs(
+          segmentId,
+          endTimeMilliseconds
+        );
+
         // Fire-and-forget: without the catch, a rejection here is unhandled
         // and crashes the process (defense in depth — publishSpan also
         // contains its own failures).
@@ -124,6 +135,7 @@ export class StreamOrchestrator implements AudioConsumerPort {
             transcript: text,
             isFinal: isFinal,
             resultEndTimeMs: endTimeMilliseconds,
+            ...(audioEndAtMs !== undefined && { audioEndAtMs }),
             confidence,
             segmentId,
             sessionId,
@@ -229,7 +241,9 @@ export class StreamOrchestrator implements AudioConsumerPort {
       stt.stop();
       throw err;
     }
-    return makeGoogleHandle(stt);
+    return makeGoogleHandle(stt, () =>
+      this.audioClock.markFirstAudio(segmentId)
+    );
   }
 
   private _scheduleNextRestart(

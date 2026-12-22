@@ -41,7 +41,8 @@ class RecordingPusher:
 
     async def push_to_client(self, push_text, sequence, *, source_text=None,
                              session_id=None, segment_id=None, source_lang=None,
-                             target_lang=None, confidence=None):
+                             target_lang=None, confidence=None,
+                             audio_end_at=None):
         self.pushed.append({
             'push_text': push_text, 'sequence': sequence,
             'source_text': source_text, 'session_id': session_id,

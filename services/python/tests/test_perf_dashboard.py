@@ -24,6 +24,7 @@ GITIGNORE_PATH = REPO_ROOT / ".gitignore"
 GITIGNORE_EXCEPTION_LINE = "!infra/grafana/provisioning/dashboards/*.json"
 
 EXPECTED_DATASOURCE = {"type": "prometheus", "uid": "${DS}"}
+PG_DATASOURCE = {"type": "grafana-postgresql-datasource", "uid": "neemba-pg"}
 
 # Keep in sync with services/node/src/monitoring/metrics.ts (6 custom metrics)
 # plus the collectDefaultMetrics event-loop series the dashboard uses.
@@ -76,9 +77,44 @@ def iter_panels(dashboard: dict) -> Iterator[dict]:
 
 
 def iter_targets(dashboard: dict) -> Iterator[tuple[dict, dict]]:
+    """Yield (panel, target) for Prometheus targets only (those with `expr`).
+
+    The control-room message table (grafana-control-room-m2 AC-42) carries a
+    PostgreSQL `rawSql` target with no `expr`; it is outside the metric-name
+    contract and is checked by test_control_room_config.py instead.
+    """
     for panel in iter_panels(dashboard):
         for target in panel.get("targets", []):
-            yield panel, target
+            if "expr" in target:
+                yield panel, target
+
+
+def is_message_table(panel: dict) -> bool:
+    """The single allowed non-Prometheus panel (grafana-control-room-m2 AC-43)."""
+    return panel.get("type") == "table" and panel.get("datasource") == PG_DATASOURCE
+
+
+def datasource_violations(dashboard: dict) -> tuple[list, list, list]:
+    """(non-Prometheus panels, panels off ${DS}, targets off ${DS}).
+
+    Exactly one message table may be off ${DS}; it and its targets are
+    excluded from the second and third lists, every other one is reported.
+    """
+    non_row = [p for p in iter_panels(dashboard) if p.get("type") != "row"]
+    non_prom = [p for p in non_row if p.get("datasource") != EXPECTED_DATASOURCE]
+    allowed = [p for p in non_prom if is_message_table(p)]
+    exempt_id = allowed[0].get("id") if len(non_prom) == 1 and len(allowed) == 1 else None
+    panel_violations = [
+        (p.get("id"), p.get("datasource"))
+        for p in non_prom if p.get("id") != exempt_id
+    ]
+    target_violations = [
+        (p.get("id"), t.get("refId"), t.get("datasource"))
+        for p in non_row if p.get("id") != exempt_id
+        for t in p.get("targets", [])
+        if t.get("datasource") != EXPECTED_DATASOURCE
+    ]
+    return non_prom, panel_violations, target_violations
 
 
 def metric_names_in(expr: str) -> set[str]:
@@ -179,25 +215,66 @@ def test_templating_has_exactly_one_prometheus_datasource_variable_named_DS():
 
 # --- T4 ------------------------------------------------------------------------
 
+# AC-43: every non-row panel/target is on ${DS} except exactly one neemba-pg
+# message table (grafana-control-room-m2).
 def test_every_non_row_panel_and_target_uses_the_DS_template_datasource():
     dashboard = load_dashboard()
     non_row_panels = [p for p in iter_panels(dashboard) if p.get("type") != "row"]
     assert non_row_panels, "dashboard has no non-row panels"
 
-    panel_violations = [
-        (p.get("id"), p.get("datasource"))
-        for p in non_row_panels
-        if p.get("datasource") != EXPECTED_DATASOURCE
-    ]
-    target_violations = [
-        (p.get("id"), t.get("refId"), t.get("datasource"))
-        for p in non_row_panels
-        for t in p.get("targets", [])
-        if t.get("datasource") != EXPECTED_DATASOURCE
-    ]
+    non_prom, panel_violations, target_violations = datasource_violations(dashboard)
 
+    assert [(p.get("id"), p.get("type"), p.get("datasource")) for p in non_prom] == [
+        (22, "table", PG_DATASOURCE)
+    ], f"expected exactly the neemba-pg message table off ${{DS}}: {non_prom}"
     assert panel_violations == [], f"panels not on {EXPECTED_DATASOURCE}: {panel_violations}"
     assert target_violations == [], f"targets not on {EXPECTED_DATASOURCE}: {target_violations}"
+
+
+def _sql_table_panel(panel_id: int, uid: str = "neemba-pg") -> dict:
+    ds = {"type": "grafana-postgresql-datasource", "uid": uid}
+    return {
+        "id": panel_id, "type": "table", "datasource": ds,
+        "gridPos": {"x": 0, "y": 99, "w": 12, "h": 8},
+        "targets": [{"refId": "A", "datasource": ds, "format": "table",
+                     "rawSql": "SELECT 1 FROM app.translations"}],
+    }
+
+
+# AC-43 mutation self-check: a second SQL panel, a third datasource, or a
+# Prometheus panel switched off ${DS} must each be reported.
+def test_ac43_datasource_check_rejects_second_sql_panel_third_datasource_and_stray_prometheus():
+    # Arrange
+    dashboard = load_dashboard()
+    second_sql = copy.deepcopy(dashboard)
+    second_sql["panels"].append(_sql_table_panel(901))
+    third_ds = copy.deepcopy(dashboard)
+    third_ds["panels"].append(_sql_table_panel(902, uid="other-pg"))
+    stray = copy.deepcopy(dashboard)
+    prom_panel = next(
+        p for p in iter_panels(stray)
+        if p.get("type") != "row" and p.get("id") not in (21, 22)
+    )
+    stray_id = prom_panel["id"]
+    prom_panel["datasource"] = {"type": "prometheus", "uid": "hardcoded"}
+    stray_target = copy.deepcopy(dashboard)
+    t_panel = next(p for p in stray_target["panels"] if p.get("id") == 21)
+    t_panel["targets"][0]["datasource"] = {"type": "prometheus", "uid": "hardcoded"}
+
+    # Act
+    _, second_panels, _ = datasource_violations(second_sql)
+    _, third_panels, _ = datasource_violations(third_ds)
+    _, stray_panels, _ = datasource_violations(stray)
+    _, _, stray_targets = datasource_violations(stray_target)
+
+    # Assert
+    assert {pid for pid, _ in second_panels} == {22, 901}
+    assert {pid for pid, _ in third_panels} == {22, 902}
+    assert stray_id in {pid for pid, _ in stray_panels}
+    assert [(pid, ref) for pid, ref, _ in stray_targets] == [(21, "A")]
+
+    # The unmutated dashboard reports nothing (the check is not always-red).
+    assert datasource_violations(dashboard)[1:] == ([], [])
 
 
 # --- T5 ------------------------------------------------------------------------
@@ -296,7 +373,7 @@ def test_ac24_one_panel_shows_channel_metrics_summed_by_lang():
     matching = [
         p for p in iter_panels(dashboard)
         if all(
-            any(m in t["expr"] for t in p.get("targets", []))
+            any(m in t.get("expr", "") for t in p.get("targets", []))
             for m in _CHANNEL_METRICS
         )
     ]
@@ -334,8 +411,8 @@ def test_one_timeseries_panel_overlays_python_loop_lag_with_python_cpu():
     matching = [
         p for p in iter_panels(dashboard)
         if p.get("type") == "timeseries"
-        and any("neemba_event_loop_lag_seconds_bucket" in t["expr"] for t in p.get("targets", []))
-        and any('process_cpu_seconds_total{job="python"}' in t["expr"] for t in p.get("targets", []))
+        and any("neemba_event_loop_lag_seconds_bucket" in t.get("expr", "") for t in p.get("targets", []))
+        and any('process_cpu_seconds_total{job="python"}' in t.get("expr", "") for t in p.get("targets", []))
     ]
 
     assert matching, "no timeseries panel combines neemba_event_loop_lag_seconds_bucket with process_cpu_seconds_total{job=\"python\"}"
@@ -343,20 +420,133 @@ def test_one_timeseries_panel_overlays_python_loop_lag_with_python_cpu():
 
 # --- T9 ------------------------------------------------------------------------
 
+_BY_CLAUSE = re.compile(r"\bby\s*\(([^)]*)\)")
+
+
+def _by_clause_keeps_le(expr: str) -> bool:
+    """True when some `by (...)` clause lists `le` (alone or with other labels).
+
+    `by (le)` and `by (le, lang)` both keep the bucket boundary that
+    histogram_quantile needs; `by (lang)` drops it and yields no data.
+    """
+    for clause in _BY_CLAUSE.findall(expr):
+        labels = {label.strip() for label in clause.split(",")}
+        if "le" in labels:
+            return True
+    return False
+
+
+def bad_bucket_exprs(exprs: list[str]) -> list[str]:
+    """_bucket exprs that are not histogram_quantile(... by (le[, ...]))."""
+    return [
+        e for e in exprs
+        if "_bucket" in e
+        and (not e.startswith("histogram_quantile(") or not _by_clause_keeps_le(e))
+    ]
+
+
 def test_bucket_exprs_use_histogram_quantile_over_sum_by_le():
     dashboard = load_dashboard()
     bucket_exprs = [t["expr"] for _, t in iter_targets(dashboard) if "_bucket" in t["expr"]]
     assert bucket_exprs, "dashboard has no _bucket exprs"
 
-    bad = [
-        e for e in bucket_exprs
-        if not e.startswith("histogram_quantile(") or "by (le)" not in e
+    bad = bad_bucket_exprs(bucket_exprs)
+
+    assert bad == [], f"_bucket exprs that do not use histogram_quantile(... by (le[, ...])): {bad}"
+
+
+# AC-19: the widened T9 accepts `by (le, lang)` but still rejects a by clause
+# without `le` and a bare rate over buckets (mutation self-check).
+def test_ac19_bucket_check_accepts_le_with_lang_and_rejects_missing_le_or_quantile():
+    # Arrange
+    good_by_le = (
+        "histogram_quantile(0.95, sum(rate(x_bucket[$__rate_interval])) by (le))"
+    )
+    good_by_le_lang = (
+        "histogram_quantile(0.95, sum(rate(x_bucket[$__rate_interval])) by (le, lang))"
+    )
+    no_le = "histogram_quantile(0.95, sum(rate(x_bucket[5m])) by (lang))"
+    no_quantile = "rate(x_bucket[5m])"
+    plain_sum_by_lang = "sum(rate(x_bucket[5m])) by (lang)"
+
+    # Act
+    bad = bad_bucket_exprs(
+        [good_by_le, good_by_le_lang, no_le, no_quantile, plain_sum_by_lang])
+
+    # Assert
+    assert bad == [no_le, no_quantile, plain_sum_by_lang]
+
+    # The real dashboard with one target mutated to drop `le` must be reported.
+    dashboard = load_dashboard()
+    mutated = copy.deepcopy(dashboard)
+    target = next(t for _, t in iter_targets(mutated) if "_bucket" in t["expr"])
+    target["expr"] = plain_sum_by_lang
+    mutated_bad = bad_bucket_exprs(
+        [t["expr"] for _, t in iter_targets(mutated)])
+    assert mutated_bad == [plain_sum_by_lang]
+
+
+# --- AC-42 ---------------------------------------------------------------------
+
+# AC-42: the real dashboard carries exactly one PostgreSQL rawSql target (the
+# message table) and iter_targets yields only the Prometheus `expr` targets.
+def test_ac42_iter_targets_skips_the_message_table_sql_target():
+    # Arrange
+    dashboard = load_dashboard()
+    all_targets = [
+        (p.get("id"), t) for p in iter_panels(dashboard) for t in p.get("targets", [])
     ]
 
-    assert bad == [], f"_bucket exprs that do not use histogram_quantile(... by (le)): {bad}"
+    # Act
+    yielded = list(iter_targets(dashboard))
+    sql_targets = [(pid, t) for pid, t in all_targets if "rawSql" in t]
+
+    # Assert
+    assert [pid for pid, _ in sql_targets] == [22]
+    assert all("expr" not in t for _, t in sql_targets)
+    assert len(yielded) == len(all_targets) - 1
+    assert all("expr" in t for _, t in yielded)
+    assert all(p.get("id") != 22 for p, _ in yielded)
 
 
-# --- T10 -----------------------------------------------------------------------
+# AC-42: with SQL targets mixed in, the T6 and AC-19 mutation checks still
+# catch a typo / a dropped `le`, and the SQL text itself is never metric-checked.
+def test_ac42_metric_and_bucket_mutations_still_caught_with_sql_targets_present():
+    # Arrange
+    dashboard = load_dashboard()
+    mutated = copy.deepcopy(dashboard)
+    mutated["panels"].append({
+        "id": 903, "type": "table", "datasource": PG_DATASOURCE,
+        "gridPos": {"x": 0, "y": 99, "w": 12, "h": 8},
+        "targets": [{"refId": "A", "datasource": PG_DATASOURCE, "format": "table",
+                     "rawSql": "SELECT neemba_not_a_metric_bucket FROM app.translations"}],
+    })
+    typo = "neemba_translate_duration_second_bucket"
+    typo_target = next(
+        t for _, t in iter_targets(mutated)
+        if "neemba_translate_duration_seconds_bucket" in t["expr"]
+    )
+    typo_target["expr"] = typo_target["expr"].replace(
+        "neemba_translate_duration_seconds_bucket", typo)
+    no_le = "sum(rate(x_bucket[5m])) by (lang)"
+    bucket_target = next(
+        t for _, t in iter_targets(mutated)
+        if "_bucket" in t["expr"] and t is not typo_target
+    )
+    bucket_target["expr"] = no_le
+
+    # Act
+    unknown = unknown_metric_names(mutated)
+    bad = bad_bucket_exprs([t["expr"] for _, t in iter_targets(mutated)])
+
+    # Assert
+    assert any(typo in names for names in unknown.values()), unknown
+    assert not any("neemba_not_a_metric_bucket" in names for names in unknown.values())
+    assert no_le in bad
+    assert unknown_metric_names(dashboard) == {}
+
+
+# --- T10-----------------------------------------------------------------------
 
 def test_gitignore_has_exception_line_for_grafana_dashboard_json():
     lines = GITIGNORE_PATH.read_text(encoding="utf-8").splitlines()
