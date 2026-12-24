@@ -16,6 +16,15 @@ const toMillis = (t?: { seconds?: number | string; nanos?: number }) => {
   return Math.floor(s * 1000 + n / 1_000_000);
 };
 
+// Rewrites applied by STT itself before results come back. Matching is by exact
+// text, so only phrases misheard the same way every week belong here. Keep the
+// whole phrase: "죽도록" alone is an ordinary adverb.
+const TRANSCRIPT_NORMALIZATION = {
+  entries: [
+    { search: "죽도록 마치겠습니다", replace: "축도로 마치겠습니다" },
+  ],
+};
+
 export class GoogleSttV2Adapter implements SpeechToTextPort {
   constructor(
     private readonly speechClient: speech.SpeechClient,
@@ -99,6 +108,7 @@ export class GoogleSttV2Adapter implements SpeechToTextPort {
             sampleRateHertz: 16000,
             audioChannelCount: 1,
           },
+          transcriptNormalization: TRANSCRIPT_NORMALIZATION,
         },
         streamingFeatures: {
           interimResults: true,

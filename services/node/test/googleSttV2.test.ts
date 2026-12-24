@@ -356,3 +356,52 @@ describe("adapter → session → orchestrator sentence stream equivalence (AC-2
     expect(withOffsets.publishedSegmentIds).toEqual(without.publishedSegmentIds);
   });
 });
+
+// The recognizer hears the closing announcement "축도로 마치겠습니다" as
+// "죽도록 마치겠습니다" every Sunday, so the request asks STT to rewrite it.
+describe("GoogleSttV2Adapter — transcript normalization", () => {
+  beforeEach(() => {
+    silenceAdapterLogs();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const sentEntries = () => {
+    const stream = new EventEmitter() as FakeStream;
+    stream.write = vi.fn();
+    stream.end = vi.fn();
+    const adapter = new GoogleSttV2Adapter(
+      { _streamingRecognize: () => stream } as never,
+      "recognizer"
+    );
+    adapter
+      .startStreaming({
+        languageCodes: ["ko-KR"],
+        model: "latest_long",
+        onTranscript: vi.fn(),
+        onError: vi.fn(),
+      })
+      .configureOnce();
+    return stream.write.mock.calls[0][0].streamingConfig.config
+      .transcriptNormalization?.entries;
+  };
+
+  it("첫 요청에 폐회 멘트 치환이 실려야 한다", () => {
+    expect(sentEntries()).toContainEqual({
+      search: "죽도록 마치겠습니다",
+      replace: "축도로 마치겠습니다",
+    });
+  });
+
+  // "죽도록" alone is an ordinary adverb ("죽도록 충성하라").
+  it("일반 부사 '죽도록' 은 단독으로 치환 대상이 아니어야 한다", () => {
+    const searches = (sentEntries() ?? []).map(
+      (entry: { search: string }) => entry.search
+    );
+
+    expect(searches.length).toBeGreaterThan(0);
+    expect(searches).not.toContain("죽도록");
+  });
+});
