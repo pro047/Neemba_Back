@@ -164,6 +164,7 @@ function createRtmpHarness(duringPythonStart: () => Promise<void>) {
     recordStop: () => {},
     graceMs: () => 60_000,
     noPublisherGraceMs: () => 600_000,
+    noAudioMs: () => 3_600_000,
   };
   const lifecycle = createSessionLifecycle(deps);
 

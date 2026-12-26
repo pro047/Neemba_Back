@@ -23,6 +23,11 @@ const DEFAULT_PUBLISH_DONE_GRACE_SEC = 120;
 // expires no matter how long this is.
 const DEFAULT_NO_PUBLISHER_GRACE_SEC = 1800;
 
+// One hour without audio (user decision 2026-12-26). The 2026-12-25 service had
+// a gap of about ten minutes, and closing too early drops listeners with 4410.
+// The monitor alert text says "1시간" — change it along with this default.
+const DEFAULT_NO_AUDIO_SEC = 3600;
+
 // Read per call rather than at import: the grace window is an operational
 // knob (church network quality), and reading it live keeps it overridable in
 // tests — same reason RTMP_PUBLISH_KEY is read inside the handler.
@@ -37,6 +42,12 @@ function noPublisherGraceMs(): number {
   const raw = Number(process.env.RTMP_NO_PUBLISHER_GRACE_SEC);
   const seconds =
     Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_NO_PUBLISHER_GRACE_SEC;
+  return seconds * 1000;
+}
+
+export function noAudioMs(): number {
+  const raw = Number(process.env.RTMP_NO_AUDIO_SEC);
+  const seconds = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_NO_AUDIO_SEC;
   return seconds * 1000;
 }
 
@@ -253,6 +264,7 @@ const defaultLifecycle = createSessionLifecycle({
   recordStop: incSessionStopped,
   graceMs: publishDoneGraceMs,
   noPublisherGraceMs,
+  noAudioMs,
 });
 
 export default createRtmpRouter(defaultLifecycle);

@@ -337,6 +337,44 @@ def test_no_publisher_stop_does_not_fire_the_normal_stop_rule():
     assert not any('방송 종료' in a for a in alerts)
 
 
+NO_AUDIO_STOP = 'neemba_session_stopped_total{reason="no_audio"}'
+
+
+def test_소리가_없어_닫히면_전용_알림만_한_번_보내야_한다():
+    # Arrange
+    zero = {AUTO_STOP: 0.0, NO_PUBLISHER_STOP: 0.0, NO_AUDIO_STOP: 0.0}
+    state, alerts = evaluate({}, samples(**zero), now=T0)
+    assert alerts == []
+    stopped = samples(neemba_hub_active_session=0.0,
+                      **{**zero, NO_AUDIO_STOP: 1.0})
+
+    # Act
+    state, first = evaluate(state, stopped, now=T0 + 60)
+    state, second = evaluate(state, stopped, now=T0 + 120)
+
+    # Assert
+    assert len(first) == 1
+    assert '소리가 1시간 없어 세션을 정리' in first[0]
+    assert first[0].startswith('ℹ️')
+    assert '방송 종료' not in first[0]
+    assert '방송 없음' not in first[0]
+    assert second == []
+
+
+@pytest.mark.parametrize('metric', [AUTO_STOP, NO_PUBLISHER_STOP])
+def test_다른_사유로_닫히면_소리_없음_알림이_나가지_않아야_한다(metric):
+    state, _ = evaluate({}, samples(**{metric: 0.0, NO_AUDIO_STOP: 0.0}), now=T0)
+
+    _, alerts = evaluate(
+        state,
+        samples(neemba_hub_active_session=0.0,
+                **{metric: 1.0, NO_AUDIO_STOP: 0.0}),
+        now=T0 + 60)
+
+    assert len(alerts) == 1
+    assert '소리가 1시간 없어' not in alerts[0]
+
+
 def test_auto_stop_does_not_repeat_without_a_new_increase():
     state, _ = evaluate({}, samples(**{AUTO_STOP: 0.0}), now=T0)
     state, alerts = evaluate(state, samples(**{AUTO_STOP: 1.0}), now=T0 + 60)
