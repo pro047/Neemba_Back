@@ -63,7 +63,14 @@ export type SessionLifecycleDeps = {
   // OBS". Different orders of magnitude, and this one is safe to make generous
   // because arriving audio re-arms it.
   noPublisherGraceMs: () => number;
+  // How long a session may go without audio before it is closed, whatever the
+  // publisher slot says. Backstop for a lost or mismatched on_publish_done.
+  noAudioMs: () => number;
 };
+
+// setTimeout turns any longer delay into 1ms, which would make the re-arming
+// timer below spin. An over-long setting just wakes up early and re-arms.
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 export type SessionLifecycle = ReturnType<typeof createSessionLifecycle>;
 
@@ -72,6 +79,9 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps) {
   let pipeline: PipelineHandle | null = null;
   let publisherClientId: string | null = null;
   let graceTimer: NodeJS.Timeout | null = null;
+  // Kept apart from graceTimer: on_publish cancels that one, and must never
+  // touch this one (2026-12-25 incident).
+  let noAudioTimer: NodeJS.Timeout | null = null;
   // What a joiner is handed (P1 D1). Written only once the session is fully up,
   // and cleared everywhere currentSessionId is cleared — a url that outlives its
   // session would hand the next listener a socket to a dead broadcast.
@@ -97,6 +107,12 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps) {
     graceTimer = null;
   };
 
+  const cancelNoAudioStop = (): void => {
+    if (!noAudioTimer) return;
+    clearTimeout(noAudioTimer);
+    noAudioTimer = null;
+  };
+
   const teardown = async (reason: SessionStopReason): Promise<void> => {
     const sessionId = currentSessionId;
     if (!sessionId) return;
@@ -108,6 +124,7 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps) {
     // with it — a joiner must never receive a url for a session being torn down.
     forgetSession();
     cancelAutoStop();
+    cancelNoAudioStop();
     deps.recordStop(reason);
 
     try {
@@ -171,6 +188,43 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps) {
     graceTimer = timer;
   };
 
+  // Closes the session once limitMs has passed since the last audio, or since
+  // the session started if none ever arrived. Audio does not reset the timer
+  // directly; each expiry re-arms for whatever is left of the window.
+  const scheduleNoAudioStop = (): void => {
+    if (!currentSessionId) return;
+    cancelNoAudioStop();
+    const armedFor = currentSessionId;
+    const startedAt = Date.now();
+    const limitMs = deps.noAudioMs();
+
+    const arm = (delayMs: number): void => {
+      const timer = setTimeout(() => {
+        noAudioTimer = null;
+        if (currentSessionId !== armedFor) return;
+
+        const silentSince = pipeline?.lastAudioAt() ?? startedAt;
+        const remainingMs = silentSince + limitMs - Date.now();
+        if (remainingMs > 0) {
+          // Capped at limitMs: a wall clock stepped backwards would otherwise
+          // push the deadline out by the size of the step.
+          arm(Math.min(remainingMs, limitMs));
+          return;
+        }
+
+        console.log(
+          `session ${armedFor}: no audio for ${limitMs / 1000}s — auto-stopping (no_audio)`
+        );
+        void teardown("no_audio").catch((err) =>
+          console.error(`session ${armedFor}: auto-stop failed`, err)
+        );
+      }, Math.min(delayMs, MAX_TIMER_DELAY_MS));
+      timer.unref?.();
+      noAudioTimer = timer;
+    };
+    arm(limitMs);
+  };
+
   const beginSession = async (
     languages: SessionLanguages
   ): Promise<SessionStartResult> => {
@@ -213,6 +267,7 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps) {
       // untouched. Placed after `pipeline` is assigned — the timer reads
       // lastAudioAt off it. (2026-08-24 incident)
       if (!publisherClientId) scheduleAutoStop("no_publisher");
+      scheduleNoAudioStop();
       // Publish the join cache only now — everything a joiner needs exists.
       currentWebSocketUrl = webSocketUrl;
       currentLanguages = languages;

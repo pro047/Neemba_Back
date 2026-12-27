@@ -31,6 +31,7 @@ function buildLifecycle(overrides: Partial<SessionLifecycleDeps> = {}) {
     recordStop: vi.fn(),
     graceMs: () => GRACE_MS,
     noPublisherGraceMs: () => NO_PUBLISHER_GRACE_MS,
+    noAudioMs: () => 3_600_000,
     ...overrides,
   };
   return {

@@ -304,6 +304,12 @@ INFO_COUNTER_RULES = [
      'neemba_session_stopped_total{reason="no_publisher"}',
      'ℹ️ 방송 없음 — 발행자가 끝내 붙지 않아 세션을 정리했습니다 {delta:.0f}회 '
      '([시작]만 눌리고 OBS 가 안 켜진 경우. 예배 중이면 발행 경로를 확인할 것)'),
+    # 2026-12-25: 종료 신호가 유실돼 남은 세션을 node 가 무음 시간으로 닫는다.
+    # '1시간' 은 node 기본값(rtmp.ts DEFAULT_NO_AUDIO_SEC)과 함께 바꿀 것.
+    ('session_stopped_no_audio',
+     'neemba_session_stopped_total{reason="no_audio"}',
+     'ℹ️ 소리 없음 — 소리가 1시간 없어 세션을 정리했습니다 {delta:.0f}회 '
+     '(예배 중이면 OBS·RTMP 확인 후 앱에서 [시작]을 다시 누를 것)'),
 ]
 
 
